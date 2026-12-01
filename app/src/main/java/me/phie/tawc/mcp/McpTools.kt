@@ -53,6 +53,7 @@ class ToolException(message: String) : Exception(message)
  */
 class McpTools(private val context: Context) {
     private val store = InstallationStore(context)
+    private val finishedOps = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
 
     data class Tool(
         val name: String,
@@ -506,6 +507,11 @@ class McpTools(private val context: Context) {
             DistroRegistry.defaultForHost() ?: throw ToolException("no distro can be installed on this ABI")
         }
 
+        val methodKey = args.str("method")?.also { key ->
+            if (InstallationMethod.forKey(context, key) == null) {
+                throw ToolException("install method '$key' is not available in this build")
+            }
+        }
         val bootstrapUrl = args.str("bootstrap_url")
         if (bootstrapUrl != null) {
             requireHttpUrl(bootstrapUrl, "bootstrap_url")
@@ -527,11 +533,6 @@ class McpTools(private val context: Context) {
             )
         }
 
-        val methodKey = args.str("method")?.also { key ->
-            if (InstallationMethod.forKey(context, key) == null) {
-                throw ToolException("install method '$key' is not available in this build")
-            }
-        }
         val opId = "install:$id"
         InstallationService.startInstall(
             context = context,
@@ -571,51 +572,72 @@ class McpTools(private val context: Context) {
         var op = OperationsRegistry.get(opId)
         // startInstall hands off through startForegroundService, so the
         // registry entry appears asynchronously; also covers a fast
-        // rejection that lives for ~2s only.
+        // rejection, whose transient op lives for ~2s only.
         val appearDeadline = System.currentTimeMillis() + 10_000
         while (op == null && System.currentTimeMillis() < appearDeadline) {
             Thread.sleep(150)
             op = OperationsRegistry.get(opId)
         }
         if (op == null) {
-            return JSONObject()
+            return remember(opId, JSONObject()
+                .put("op_id", opId)
                 .put("finished", true)
                 .put("success", false)
-                .put("error", "operation '$opId' never appeared (rejected before start?)")
+                .put("error", "operation '$opId' never appeared (rejected before start?)"))
         }
         var logTail: List<String> = emptyList()
+        var stage = me.phie.tawc.ops.OperationStage.IDLE
+        var message = ""
         while (true) {
-            val cur = OperationsRegistry.get(opId) ?: break
-            logTail = cur.log.replayCache
-            val stage = cur.progress.value.stage
+            val current = OperationsRegistry.get(opId)
+            if (current == null) {
+                // Unregistered between polls. If we already saw a
+                // terminal stage the loop would have returned; reaching
+                // here means the op vanished while still non-terminal.
+                return remember(opId, JSONObject()
+                    .put("op_id", opId)
+                    .put("finished", true)
+                    .put("success", false)
+                    .put("stage", stage.name)
+                    .put("message", "operation left the registry without a terminal status: $message")
+                    .put("log_tail", JSONArray(logTail.takeLast(80))))
+            }
+            logTail = current.log.replayCache
+            stage = current.progress.value.stage
+            message = current.progress.value.message
             if (stage.isTerminal) {
-                val msg = cur.progress.value.message
-                return JSONObject()
+                return remember(opId, JSONObject()
+                    .put("op_id", opId)
                     .put("finished", true)
                     .put("success", stage == me.phie.tawc.ops.OperationStage.DONE)
                     .put("stage", stage.name)
-                    .put("message", msg)
-                    .put("log_tail", JSONArray(logTail.takeLast(80)))
+                    .put("message", message)
+                    .put("log_tail", JSONArray(logTail.takeLast(80))))
             }
             if (System.currentTimeMillis() > deadline) {
-                return JSONObject()
+                return remember(opId, JSONObject()
+                    .put("op_id", opId)
                     .put("finished", false)
                     .put("success", false)
                     .put("timed_out", true)
                     .put("stage", stage.name)
-                    .put("message", cur.progress.value.message)
-                    .put("log_tail", JSONArray(logTail.takeLast(80)))
+                    .put("message", message)
+                    .put("log_tail", JSONArray(logTail.takeLast(80))))
             }
             Thread.sleep(400)
         }
-        // Unregistered between polls: the last snapshot we saw decides.
-        val lastStage = op.progress.value.stage
-        return JSONObject()
-            .put("finished", true)
-            .put("success", lastStage == me.phie.tawc.ops.OperationStage.DONE)
-            .put("stage", lastStage.name)
-            .put("message", op.progress.value.message)
-            .put("log_tail", JSONArray(logTail.takeLast(80)))
+    }
+
+    /**
+     * Keep the last few operation snapshots so `tawc_operation` can
+     * still explain a failure after the registry has dropped the op
+     * (the app unregisters on terminal by design). Bounded and
+     * best-effort: this is diagnostics, not state.
+     */
+    private fun remember(opId: String, snapshot: JSONObject): JSONObject {
+        if (finishedOps.size >= MAX_REMEMBERED_OPS) finishedOps.clear()
+        finishedOps[opId] = JSONObject(snapshot.toString())
+        return snapshot
     }
 
     // --------------------------------------------------------- installations
@@ -841,18 +863,34 @@ class McpTools(private val context: Context) {
         requireHttpUrl(url, "url")
         val timeout = args.long("timeout_ms", 15_000).coerceIn(1_000, 120_000).toInt()
         val checkBody = args.bool("check_body", false)
-        val result = JSONObject().put("url", url)
-        var conn: HttpURLConnection? = null
         val started = System.currentTimeMillis()
+        var result = probeOnce(url, if (checkBody) "GET" else "HEAD", timeout, checkBody)
+        val status = result.optInt("status", -1)
+        // A fair number of mirrors reject HEAD but serve GET normally.
+        // Retry with a one-byte range before declaring the link dead.
+        if (!checkBody && (status == 403 || status == 405 || status == 501)) {
+            result = probeOnce(url, "GET", timeout, true).put("head_rejected", true)
+        }
+        return result.put("duration_ms", System.currentTimeMillis() - started)
+    }
+
+    private fun probeOnce(
+        url: String,
+        method: String,
+        timeout: Int,
+        readBody: Boolean,
+    ): JSONObject {
+        val result = JSONObject().put("url", url).put("method", method)
+        var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = timeout
                 readTimeout = timeout
-                requestMethod = if (checkBody) "GET" else "HEAD"
+                requestMethod = method
                 setRequestProperty("User-Agent", "TAWC-MCP/1.0")
                 setRequestProperty("Accept", "*/*")
-                if (checkBody) setRequestProperty("Range", "bytes=0-511")
+                if (readBody) setRequestProperty("Range", "bytes=0-511")
             }
             val code = conn.responseCode
             result.put("status", code)
@@ -862,7 +900,7 @@ class McpTools(private val context: Context) {
             result.put("content_length", conn.contentLengthLong)
             result.put("last_modified", conn.getHeaderField("Last-Modified") ?: "")
             result.put("etag", conn.getHeaderField("ETag") ?: "")
-            if (checkBody) {
+            if (readBody) {
                 val stream = if (code >= 400) conn.errorStream else conn.inputStream
                 val bytes = stream?.use { readUpTo(it, 512) } ?: ByteArray(0)
                 result.put("body_prefix_bytes", bytes.size)
@@ -875,7 +913,7 @@ class McpTools(private val context: Context) {
         } finally {
             conn?.disconnect()
         }
-        return result.put("duration_ms", System.currentTimeMillis() - started)
+        return result
     }
 
     private fun readUpTo(input: InputStream, max: Int): ByteArray {
@@ -1281,7 +1319,14 @@ class McpTools(private val context: Context) {
     private fun operation(args: JSONObject): JSONObject {
         val opId = args.str("op_id") ?: throw ToolException("op_id is required")
         val op = OperationsRegistry.get(opId)
-            ?: return JSONObject().put("op_id", opId).put("running", false)
+        if (op == null) {
+            val cached = finishedOps[opId]
+            return if (cached != null) {
+                JSONObject(cached.toString()).put("running", false).put("cached", true)
+            } else {
+                JSONObject().put("op_id", opId).put("running", false)
+            }
+        }
         return JSONObject()
             .put("op_id", opId)
             .put("running", true)
@@ -1344,5 +1389,6 @@ class McpTools(private val context: Context) {
     companion object {
         private const val MAX_OUTPUT = 256 * 1024
         private const val MAX_LIST_ENTRIES = 2_000
+        private const val MAX_REMEMBERED_OPS = 32
     }
 }

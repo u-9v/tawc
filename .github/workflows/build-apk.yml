@@ -110,6 +110,15 @@ jobs:
       - name: Fetch pinned dependencies
         run: scripts/fetch-release-deps.sh
 
+      - name: Configure Maven mirrors
+        run: |
+          # Hosted runners reach Google/Maven Central directly; this
+          # probe also keeps the build alive on networks that do not,
+          # and tells us which repositories answered when it fails.
+          env | grep -i -E '^(https?|no|all)_proxy=' || true
+          chmod +x ci/maven-mirrors.sh
+          ci/maven-mirrors.sh
+
       - name: Build release APK
         run: |
           ./gradlew assembleRelease \
