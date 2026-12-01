@@ -1,0 +1,141 @@
+name: sync-upstream
+
+# Keeps this fork a moving mirror of wmww/tawc.
+#
+#   main : always a fast-forward copy of upstream/main (force-pushed).
+#   mcp  : main + our MCP feature. Upstream changes are merged in with
+#          `-X ours`, which resolves conflicting hunks in favour of the
+#          fork — so the MCP files and the few integration points can
+#          never be clobbered by an upstream refactor. Non-conflicting
+#          upstream changes merge normally.
+#
+# After the merge the job asserts the integration points still exist,
+# then pushes and calls build-apk.yml to produce a fresh APK. If the
+# merge cannot be resolved (delete/modify conflict, renamed file), the
+# job aborts without pushing, opens an issue, and fails loudly instead
+# of shipping a half-merged tree.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.push.outputs.changed }}
+      upstream_sha: ${{ steps.upstream.outputs.sha }}
+    steps:
+      - name: Checkout mcp
+        uses: actions/checkout@v4
+        with:
+          ref: mcp
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "tawc-mcp-sync[bot]"
+          git config user.email "tawc-mcp-sync@users.noreply.github.com"
+
+      - name: Fetch upstream
+        id: upstream
+        run: |
+          git remote add upstream https://github.com/wmww/tawc.git 2>/dev/null || true
+          git fetch --no-tags upstream main
+          echo "sha=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream into mcp
+        id: merge
+        run: |
+          set +e
+          git checkout -B mcp origin/mcp
+          git merge --no-edit -X ours \
+            -m "merge: sync upstream $(git rev-parse --short upstream/main)" upstream/main
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            git merge --abort || true
+          else
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify MCP integration survived
+        id: verify
+        if: steps.merge.outputs.conflict == 'false'
+        run: |
+          set -e
+          fail() { echo "::error::$1"; exit 1; }
+          test -f app/src/main/java/me/phie/tawc/mcp/McpServer.kt || fail "mcp/McpServer.kt disappeared"
+          test -f app/src/main/java/me/phie/tawc/mcp/McpTools.kt || fail "mcp/McpTools.kt disappeared"
+          grep -q 'McpRuntime.ensureStarted' app/src/main/java/me/phie/tawc/TawcApplication.kt \
+            || fail "TawcApplication no longer starts the MCP server"
+          grep -q 'BootstrapOverrides.apply' app/src/main/java/me/phie/tawc/install/Installer.kt \
+            || fail "Installer no longer applies bootstrap overrides"
+          grep -q '\.mcp\.McpActivity' app/src/main/AndroidManifest.xml \
+            || fail "McpActivity missing from the manifest"
+          grep -q 'tawc_list_distros' app/src/main/java/me/phie/tawc/mcp/McpTools.kt \
+            || fail "tool registry looks truncated"
+          echo "MCP integration intact"
+
+      - name: Push mirror and fork
+        id: push
+        if: steps.merge.outputs.conflict == 'false' && steps.verify.outcome == 'success'
+        run: |
+          set -e
+          # main is a pure mirror; force is correct even after an
+          # upstream rewrite. Skip the push when nothing moved.
+          if [ "$(git rev-parse origin/main 2>/dev/null || echo none)" != "$(git rev-parse ${{ steps.upstream.outputs.sha }})" ]; then
+            git push --force origin ${{ steps.upstream.outputs.sha }}:refs/heads/main
+          fi
+          if [ "$(git rev-parse mcp)" != "$(git rev-parse origin/mcp)" ]; then
+            git push origin mcp
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Revert and report merge failure
+        if: steps.merge.outputs.conflict == 'true' || steps.verify.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          body=$(cat <<'EOF'
+          Automatic upstream sync could not be applied cleanly.
+
+          - Upstream commit: \`${{ steps.upstream.outputs.sha }}\`
+          - Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          \`mcp\` was left untouched. Resolve the conflict locally:
+
+          \`\`\`
+          git fetch upstream
+          git checkout mcp
+          git merge upstream/main
+          \`\`\`
+
+          Keep the files under \`app/src/main/java/me/phie/tawc/mcp/\` and the
+          marked integration points (manifest activity, TawcApplication
+          runtime start, Installer override hook, Settings card).
+          EOF
+          )
+          gh issue create \
+            --title "Upstream sync failed ($(date -u +%Y-%m-%d))" \
+            --body "$body" || true
+          exit 1
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      ref: mcp

@@ -1,0 +1,159 @@
+name: build-apk
+
+# Builds the MCP-enabled fork and publishes a signed APK.
+#
+# The signing key lives in ci/tawc-ci.jks.b64 with the password below.
+# It is a build-only identity ("TAWC MCP CI"): it carries no personal
+# data and is not an F-Droid/Play signing key. Because it is public,
+# update trust rests on the download source, not the key — fine for a
+# self-hosted fork, NOT fine for store distribution.
+
+on:
+  push:
+    branches: [mcp]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch or SHA to build
+        type: string
+        required: false
+        default: mcp
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK/NDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.93.0
+          targets: aarch64-linux-android,x86_64-linux-android,aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gawk pkg-config curl libarchive-tools file meson ninja-build \
+            bison autoconf automake libtool libtool-bin libltdl-dev perl python3 \
+            python3-libxml2 xsltproc libexpat1-dev \
+            libwayland-dev libwayland-bin libwayland-egl-backend-dev wayland-protocols \
+            libvulkan-dev patchelf libx11-dev libx11-xcb-dev libxcb1-dev \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            libc6-arm64-cross linux-libc-dev-arm64-cross
+          # Ubuntu's default awk is mawk, which lacks strtonum(); proot's
+          # loader-info.awk needs gawk.
+          sudo update-alternatives --set awk /usr/bin/gawk
+
+      - name: Install cargo-ndk and bindgen
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo install bindgen-cli --locked
+
+      - name: Cache Gradle and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+            compositor/target
+          key: ${{ runner.os }}-tawc-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'deps/deps.list', 'rust-toolchain.toml', 'compositor/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-tawc-
+
+      - name: Fetch pinned dependencies
+        run: scripts/fetch-release-deps.sh
+
+      - name: Build release APK
+        run: |
+          ./gradlew assembleRelease \
+            -PtawcGraphics=libhybris,cpu \
+            -PtawcXwayland=true \
+            -PtawcAbis=arm64-v8a \
+            -PtawcMethods=tawcroot \
+            --no-daemon --console=plain
+
+      - name: Sign APK
+        env:
+          KEYSTORE_PASS: tawc-ci-8f3a1c5e7b2d
+        run: |
+          mkdir -p "$HOME/Android"
+          base64 -d ci/tawc-ci.jks.b64 > "$HOME/Android/keystore.jks"
+          KEYSTORE_PATH="$HOME/Android/keystore.jks" \
+            scripts/build-release-apk.sh --no-build
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Rename artifact
+        id: apk
+        run: |
+          src="$(ls app/build/outputs/apk/release/tawc-v*.apk | head -n1)"
+          name="tawc-mcp-${GITHUB_SHA::7}.apk"
+          cp "$src" "$name"
+          echo "path=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$name" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tawc-mcp-apk
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mcp-latest
+          name: TAWC MCP (latest CI build)
+          prerelease: false
+          make_latest: true
+          body: |
+            Unsigned-for-stores CI build of the MCP fork.
+
+            - Commit: `${{ github.sha }}`
+            - Branch: `${{ inputs.ref || github.ref_name }}`
+            - SHA-256: `${{ steps.apk.outputs.sha256 }}`
+            - Signed with the public CI key in `ci/` (not a store key).
+          files: ${{ steps.apk.outputs.path }}
+          fail_on_unmatched_files: true
