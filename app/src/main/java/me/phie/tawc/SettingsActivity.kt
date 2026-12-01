@@ -21,6 +21,9 @@ import me.phie.tawc.install.TawcrootMethod
 import me.phie.tawc.install.buildAndoCommitRow
 import me.phie.tawc.install.distro.DistroRegistry
 import me.phie.tawc.licenses.LicensesActivity
+import me.phie.tawc.mcp.McpActivity
+import me.phie.tawc.mcp.McpRuntime
+import me.phie.tawc.mcp.McpSettings
 import me.phie.tawc.ui.buildChildScreen
 import me.phie.tawc.ui.graphicsBackendGroup
 import me.phie.tawc.ui.pointerEmulationGroup
@@ -85,6 +88,10 @@ class SettingsActivity : AppCompatActivity() {
         )
         column.addView(
             buildSectionCard(getString(R.string.settings_compatibility), buildCompatibilitySettings()),
+            verticalLp(MATCH_PARENT, WRAP_CONTENT, bottomMargin = pad),
+        )
+        column.addView(
+            buildSectionCard("AI access (MCP)", buildMcpSettings()),
             verticalLp(MATCH_PARENT, WRAP_CONTENT, bottomMargin = pad),
         )
         column.addView(
@@ -166,6 +173,30 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
         return buildSectionCard(title, body)
+    }
+
+    /** AI access: enable/disable the MCP server and open its panel. */
+    private fun buildMcpSettings(): android.view.View {
+        val pad = (12 * resources.displayMetrics.density).toInt()
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val status = when {
+            !McpSettings.enabled -> "Disabled. Enable it to let an AI client manage distros, files and packages."
+            McpRuntime.isRunning() -> "Running on ${McpRuntime.address() ?: McpSettings.port.toString()} (loopback${if (McpSettings.allowLan) " + LAN" else ""}), token required."
+            else -> "Enabled but not listening (port ${McpSettings.port}). Open the panel and restart."
+        }
+        body.addView(
+            TextView(this).apply {
+                text = status
+                textSize = 14f
+            },
+        )
+        body.addView(
+            tonalButton("Open MCP settings") {
+                startActivity(McpActivity.intent(this@SettingsActivity))
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = pad },
+        )
+        return body
     }
 
     private fun buildSectionCard(title: String, body: android.view.View): android.view.View {

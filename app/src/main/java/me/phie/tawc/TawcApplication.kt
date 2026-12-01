@@ -7,6 +7,8 @@ import me.phie.tawc.install.BootstrapCache
 import me.phie.tawc.install.InstallationStore
 import me.phie.tawc.install.RootfsTmpSweeper
 import me.phie.tawc.install.TawcInstaller
+import me.phie.tawc.mcp.McpRuntime
+import me.phie.tawc.mcp.McpSettings
 import me.phie.tawc.ops.OperationsNotificationCenter
 import me.phie.tawc.session.SessionService
 import kotlin.concurrent.thread
@@ -32,6 +34,10 @@ class TawcApplication : Application() {
         // code (RootfsEnv on the broker thread, etc.) can read settings
         // without a Context handle. Cheap (memory-mapped pref file).
         Settings.init(this)
+        // MCP server (AI access): starts only when the user enabled it,
+        // on the loopback port saved in tawc-mcp. No-op otherwise.
+        McpSettings.init(this)
+        McpRuntime.ensureStarted(this)
         // Start the per-op notification center before any service can
         // register an Operation. The center is the single owner of the
         // `tawc-operations` notification channel and the

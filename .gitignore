@@ -37,3 +37,6 @@ app/src/main/assets/mesa-zink/
 
 # Local default device selection (see scripts/lib/select-device.sh)
 .tawctarget
+
+# CI signing key: the base64 form in ci/ is the committed copy
+ci/*.jks

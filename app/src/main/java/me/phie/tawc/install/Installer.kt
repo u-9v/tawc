@@ -146,7 +146,14 @@ class Installer(
         // ManjaroArm, where the latest GitHub release tag changes
         // weekly). Failure here aborts before disk state is laid down.
         val flavor = bootstrapFlavor ?: distro.supportedFlavor
-        val bootstrap = distro.resolveBootstrap(log, mirrorProxy, flavor)
+        // MCP/operator bootstrap override: a user- or AI-supplied mirror
+        // for a dead upstream link (see me.phie.tawc.mcp.BootstrapOverrides).
+        // Applied after the distro resolves its own descriptor so the
+        // override wins over static and dynamically-resolved URLs alike,
+        // while still going through the same integrity gate.
+        val bootstrap = me.phie.tawc.mcp.BootstrapOverrides.apply(
+            context, distro, flavor, distro.resolveBootstrap(log, mirrorProxy, flavor), log,
+        )
         val sourceUrl = when (bootstrap) {
             is TarballBootstrap -> bootstrap.url
             is PackageBootstrap -> bootstrap.archiveRoot

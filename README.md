@@ -61,3 +61,11 @@ UNEXPLAINED CLAUDESLOP
 All code outside of `deps/` is MIT ([LICENSE.MIT](LICENSE.MIT)). There's some GPLv3 code in the vendored dependencies (termux-shared's extra-keys widget), so the project as a whole is GPLv3 ([LICENSE](LICENSE)).
 
 Per-component attribution for everything bundled in the app is in-app under Settings → About → Licenses.
+
+<!-- TAWC-MCP-BEGIN -->
+## MCP fork
+
+This fork adds an in-app MCP server so an AI agent can install, inspect and repair
+Linux environments (including dead mirror links) over a local, token-protected port.
+See [MCP.md](MCP.md) and the `mcp` branch.
+<!-- TAWC-MCP-END -->

@@ -236,6 +236,15 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- AI/MCP control panel. The MCP server itself is in-process
+             (me.phie.tawc.mcp.McpRuntime) and binds a loopback socket
+             only when enabled, so there is no service to declare here.
+             See app/src/main/java/me/phie/tawc/mcp/. -->
+        <activity
+            android:name=".mcp.McpActivity"
+            android:exported="false"
+            android:label="AI access (MCP)" />
+
     </application>
 
 </manifest>
