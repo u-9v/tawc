@@ -145,12 +145,20 @@ jobs:
 
       - name: Build release APK
         run: |
-          ./gradlew assembleRelease \
-            -PtawcGraphics=libhybris,cpu \
-            -PtawcXwayland=true \
-            -PtawcAbis=arm64-v8a \
-            -PtawcMethods=tawcroot \
-            --no-daemon --console=plain
+          # Dependency resolution occasionally hits a flaky runner
+          # network (the same URLs answer 200 from everywhere else), so
+          # give it one clean retry: Gradle reuses everything the first
+          # attempt already downloaded, and the native builds resume
+          # incrementally.
+          build() {
+            ./gradlew assembleRelease \
+              -PtawcGraphics=libhybris,cpu \
+              -PtawcXwayland=true \
+              -PtawcAbis=arm64-v8a \
+              -PtawcMethods=tawcroot \
+              --no-daemon --console=plain
+          }
+          build || { echo "::warning::build failed; retrying once"; build; }
 
       - name: Sign APK
         env:

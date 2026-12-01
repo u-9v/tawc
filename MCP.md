@@ -173,6 +173,10 @@ The build needs the full host toolchain documented in
 [notes/building.md](notes/building.md) (JDK 21, Rust 1.93 + Android targets,
 NDK 27.2, aarch64 glibc cross toolchain for libhybris, Python/meson for Xwayland).
 
+On a distro whose Wayland is older than 1.23 (Ubuntu 24.04 ships 1.22), `libhybris`'s
+EGL wayland platform fails on `wl_proxy_get_display`. CI builds wayland 1.23 headers
+into `/usr` first (`ci/` step "Install wayland 1.23 headers"); the same works locally.
+
 ## Limitations
 
 - **Background starts.** Android 12+ blocks starting a foreground service from the
