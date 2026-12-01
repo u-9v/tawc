@@ -53,6 +53,10 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The action's default package list includes "tools", which
+          # no longer exists in the SDK repository.
+          packages: platform-tools
 
       - name: Install SDK/NDK packages
         run: |
