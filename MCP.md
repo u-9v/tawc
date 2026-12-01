@@ -14,7 +14,7 @@ upstream TAWC; the feature is additive and lives on the `mcp` branch.
 ```
 ┌──────────────────┐   HTTP + Bearer token   ┌──────────────────────────────┐
 │ AI client        │ ──────────────────────► │ McpServer (127.0.0.1:8765)   │
-│ (Claude, IDE…)   │ ◄────────────────────── │  └─ McpTools (26 tools)      │
+│ (Claude, IDE…)   │ ◄────────────────────── │  └─ McpTools (28 tools)      │
 └──────────────────┘   JSON-RPC 2.0 / MCP    │      ├─ InstallationService  │
         ▲                                    │      ├─ Installer/overrides  │
         │ adb forward tcp:8765 (or LAN)      │      ├─ tawcroot exec        │
