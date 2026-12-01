@@ -11,6 +11,9 @@ name: build-apk
 on:
   push:
     branches: [mcp]
+    # Docs do not change the APK; do not burn 20 minutes on them.
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
   workflow_call:
     inputs:

@@ -43,6 +43,11 @@ upstream TAWC; the feature is additive and lives on the `mcp` branch.
 The server runs inside the app process. It starts with the app when enabled; keep
 TAWC running (or a distro session active) while the AI works.
 
+> **Package name.** The build keeps upstream's `me.phie.tawc` application id and is
+> signed with the public CI key in `ci/`, so it cannot be installed *over* an official
+> or F-Droid build (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). Uninstall the existing TAWC
+> first — that also removes its installed rootfs images.
+
 ## Connect a client
 
 Over USB (recommended):
