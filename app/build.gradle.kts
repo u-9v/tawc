@@ -103,6 +103,14 @@ val xwaylandPackaged: Boolean = xwaylandPackageAbis.isNotEmpty()
 // plain ID. Host tools follow via TAWC_PACKAGE; see notes/building.md.
 val tawcAppIdSuffix: String = (project.findProperty("tawcAppIdSuffix") as String?) ?: ".dev"
 
+// Release builds keep the plain id by default — that is the one F-Droid
+// ships. `-PtawcReleaseAppIdSuffix=.mcp` yields me.phie.tawc.mcp plus a
+// distinct launcher name, i.e. an APK that installs *beside* the
+// official app instead of replacing it (different signing key, so
+// "replace" would otherwise be an install failure).
+val tawcReleaseAppIdSuffix: String =
+    (project.findProperty("tawcReleaseAppIdSuffix") as String?) ?: ""
+
 android {
     namespace = "me.phie.tawc"
     compileSdk = 36
@@ -112,6 +120,10 @@ android {
         applicationId = "me.phie.tawc"
         minSdk = 29
         targetSdk = 36
+        // Overridden by the release block when -PtawcReleaseAppIdSuffix
+        // is set; a placeholder (not a literal label) so the forked
+        // build can call itself something else in the launcher.
+        manifestPlaceholders["appLabel"] = "@string/app_name"
         // Plain release counter, single source of truth; see notes/release.md.
         versionName = "7"
         versionCode = versionName!!.toInt()
@@ -140,6 +152,10 @@ android {
         }
         getByName("release") {
             manifestPlaceholders["logScreenExported"] = "false"
+            if (tawcReleaseAppIdSuffix.isNotEmpty()) {
+                applicationIdSuffix = tawcReleaseAppIdSuffix
+                manifestPlaceholders["appLabel"] = "@string/app_name_mcp"
+            }
             // R8 shrinks and optimizes (F-Droid review asks for it; ~13
             // vs ~29 MB, mostly BouncyCastle dex) but proguard-rules.pro
             // turns obfuscation off, so crash traces stay readable

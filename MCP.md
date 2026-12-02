@@ -43,10 +43,12 @@ upstream TAWC; the feature is additive and lives on the `mcp` branch.
 The server runs inside the app process. It starts with the app when enabled; keep
 TAWC running (or a distro session active) while the AI works.
 
-> **Package name.** The build keeps upstream's `me.phie.tawc` application id and is
-> signed with the public CI key in `ci/`, so it cannot be installed *over* an official
-> or F-Droid build (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). Uninstall the existing TAWC
-> first — that also removes its installed rootfs images.
+> **Coexists with the official app.** The CI build passes
+> `-PtawcReleaseAppIdSuffix=.mcp`, so it installs as `me.phie.tawc.mcp` with the
+> launcher name **TAWC MCP** — side by side with an official/F-Droid `me.phie.tawc`,
+> each with its own data directory, rootfs images and MCP token. Both signed
+> differently, so neither can overwrite the other. Only one of them can hold port
+> 8765 at a time.
 
 ## Connect a client
 
@@ -171,8 +173,13 @@ Locally:
 ```bash
 scripts/build-app.sh            # debug, dev app id
 # or
-./gradlew assembleRelease -PtawcGraphics=libhybris,cpu
+./gradlew assembleRelease -PtawcGraphics=libhybris,cpu \
+    -PtawcReleaseAppIdSuffix=.mcp
 ```
+
+Dropping `-PtawcReleaseAppIdSuffix` builds upstream's plain `me.phie.tawc`, which is
+what a store/F-Droid release has to be; the suffix is the only difference between the
+two, so `assembleRelease` output otherwise stays byte-identical to what CI signs.
 
 The build needs the full host toolchain documented in
 [notes/building.md](notes/building.md) (JDK 21, Rust 1.93 + Android targets,

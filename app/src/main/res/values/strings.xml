@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name" translatable="false">TAWC</string>
+    <!-- Launcher name of the coexisting MCP build
+         (-PtawcReleaseAppIdSuffix=.mcp): same icon, different id, so
+         the two must be tellable apart by name. -->
+    <string name="app_name_mcp" translatable="false">TAWC MCP</string>
 
     <string name="title_install">Install</string>
     <string name="title_install_distro">Install distro</string>

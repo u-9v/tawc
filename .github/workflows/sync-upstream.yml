@@ -85,6 +85,10 @@ jobs:
             || fail "McpActivity missing from the manifest"
           grep -q 'tawc_list_distros' app/src/main/java/me/phie/tawc/mcp/McpTools.kt \
             || fail "tool registry looks truncated"
+          grep -q 'tawcReleaseAppIdSuffix' app/build.gradle.kts \
+            || fail "release application-id suffix (coexistence) is gone"
+          grep -q '\${appLabel}' app/src/main/AndroidManifest.xml \
+            || fail "manifest label placeholder is gone"
           echo "MCP integration intact"
 
       - name: Push mirror and fork
