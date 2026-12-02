@@ -158,15 +158,14 @@ tawc_backups_list
    → arch-20261202-143015, 1.8 GB, complete:true
 … break something …
 tawc_restore {name:"arch-20261202-143015", replace:"arch"}
-   → imports into arch-r2, waits for READY, then uninstalls arch
+   → imports into a fresh id (arch-2), waits for READY, then uninstalls arch
 ```
 
 Semantics that matter:
 
 - **Quiesce first.** An export stops every program in that distro (sessions, terminals,
-  and guest processes whose cmdline points into the rootfs) before the walk, so the
-  archive is crash-consistent. A long-running job in the guest makes the backup wait,
-  not lie.
+  and guest processes whose cmdline points into the rootfs) before the walk, so nothing
+  can write into the tree halfway through and the archive is crash-consistent.
 - **tawcroot only.** Export/import use the tawcroot install method; proot/chroot
   installs are refused with the method name in the error.
 - **Restore is additive until proven.** `tawc_restore` imports into a fresh id and only
@@ -179,8 +178,8 @@ Semantics that matter:
   when all-files access is granted, otherwise through MediaStore, which needs no
   permission and still shows up in the Files app; the MediaStore row stays pending
   (hidden) until the export finishes, so a cancelled run never leaves a truncated
-  file. Only if that insert fails does it fall back to the managed dir, with
-  `user_visible: false` and a `content_uri` absent.
+  file. If even that insert fails, the export falls back to the managed dir and
+  reports `user_visible: false`.
 - **Disk cost.** The archive is a compressed copy; `tawc_get_installation` reports
   free space, and the import path needs roughly the uncompressed size again.
 - **Per distro, not per phone.** The archive carries the rootfs, link store, launcher
