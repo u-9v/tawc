@@ -316,6 +316,8 @@ class McpServer(
                     "tawc_install -> tawc_exec (run packages/programs) -> tawc_get_installation. " +
                     "If a bootstrap URL is dead, find a working mirror and pass bootstrap_url " +
                     "plus signature_url or sha256 to tawc_install; the override persists. " +
+                    "Before a risky change call tawc_backup, and put it back with tawc_restore; " +
+                    "tawc_export/tawc_import move a distro to and from a user-visible archive. " +
                     "Long operations return an op_id: poll tawc_operation or use wait=true.",
             )
     }

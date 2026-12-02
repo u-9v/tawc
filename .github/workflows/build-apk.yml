@@ -204,6 +204,7 @@ jobs:
             run on the same device.
 
             - Package: `me.phie.tawc.mcp` (official: `me.phie.tawc`)
+            - MCP: 34 tools, including backup / export / import / restore
             - Commit: `${{ github.sha }}`
             - Branch: `${{ inputs.ref || github.ref_name }}`
             - SHA-256: `${{ steps.apk.outputs.sha256 }}`

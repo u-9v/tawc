@@ -85,6 +85,10 @@ jobs:
             || fail "McpActivity missing from the manifest"
           grep -q 'tawc_list_distros' app/src/main/java/me/phie/tawc/mcp/McpTools.kt \
             || fail "tool registry looks truncated"
+          test -f app/src/main/java/me/phie/tawc/mcp/DistroBackups.kt \
+            || fail "mcp/DistroBackups.kt disappeared"
+          grep -q 'tawc_restore' app/src/main/java/me/phie/tawc/mcp/McpTools.kt \
+            || fail "backup/restore tools are gone"
           grep -q 'tawcReleaseAppIdSuffix' app/build.gradle.kts \
             || fail "release application-id suffix (coexistence) is gone"
           grep -q '\${appLabel}' app/src/main/AndroidManifest.xml \

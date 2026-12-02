@@ -1,10 +1,16 @@
 package me.phie.tawc.mcp
 
+import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.system.Os
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -13,12 +19,15 @@ import java.util.concurrent.TimeUnit
 import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.PointerEmulation
 import me.phie.tawc.Settings
+import me.phie.tawc.install.AllFilesAccess
 import me.phie.tawc.install.BootstrapVerification
 import me.phie.tawc.install.EnabledMethods
 import me.phie.tawc.install.Installation
 import me.phie.tawc.install.InstallationMethod
 import me.phie.tawc.install.InstallationService
 import me.phie.tawc.install.InstallationStore
+import me.phie.tawc.install.JobStreams
+import me.phie.tawc.install.TawcrootMethod
 import me.phie.tawc.install.UserRootfsSession
 import me.phie.tawc.install.distro.Distro
 import me.phie.tawc.install.distro.DistroRegistry
@@ -53,6 +62,7 @@ class ToolException(message: String) : Exception(message)
  */
 class McpTools(private val context: Context) {
     private val store = InstallationStore(context)
+    private val backupStore = BackupStore(context)
     private val finishedOps = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
 
     data class Tool(
@@ -127,6 +137,96 @@ class McpTools(private val context: Context) {
                     .put("timeout_ms", prop("integer", "Wait timeout when wait=true (default 900000)", default = 900000)),
             ),
         ) { uninstall(it) },
+
+        tool(
+            "tawc_export",
+            "Export a READY tawcroot installation to a portable .tawc.tar.zst archive " +
+                "(rootfs, tawcroot link store, launcher state and settings) that can be " +
+                "restored on this or another phone with tawc_import. Running programs in " +
+                "the distro are stopped first. Without `path` it writes to Download/TAWC/ " +
+                "(directly with all-files access, otherwise through MediaStore, which " +
+                "needs no permission). Refuses to overwrite, needs room for a compressed " +
+                "copy. Long-running: returns an op id unless wait=true.",
+            schema(
+                required = listOf("id"),
+                props = JSONObject()
+                    .put("id", prop("string", "Installation id to export"))
+                    .put("path", prop("string", "Absolute target file, e.g. /sdcard/Download/arch.tawc.tar.zst (outside the app dirs needs all-files access)"))
+                    .put("name", prop("string", "File name stem when `path` is omitted (default: <id>-<date>)"))
+                    .put("wait", prop("boolean", "Block until the export reaches a terminal state (default false)", default = false))
+                    .put("timeout_ms", prop("integer", "Wait timeout when wait=true (default 3600000)", default = 3600000)),
+            ),
+        ) { exportDistro(it) },
+
+        tool(
+            "tawc_import",
+            "Import an export archive (or a plain Linux rootfs tarball, imported as a " +
+                "custom distro) into a new, empty installation slot. Long-running: " +
+                "returns an op id unless wait=true.",
+            schema(
+                required = listOf("archive"),
+                props = JSONObject()
+                    .put("archive", prop("string", "Absolute path or content:// URI readable by TAWC (e.g. one returned by tawc_export) of the .tawc.tar.zst / .tar.gz / .tar.zst / .tar.xz archive"))
+                    .put("id", prop("string", "New installation id (default: derived from label or file name, made unique)"))
+                    .put("label", prop("string", "Display name (default: the archive's own label)"))
+                    .put("wait", prop("boolean", "Block until the import reaches a terminal state (default false)", default = false))
+                    .put("timeout_ms", prop("integer", "Wait timeout when wait=true (default 1800000)", default = 1800000)),
+            ),
+        ) { importArchive(it) },
+
+        tool(
+            "tawc_backup",
+            "Snapshot a READY tawcroot installation into the managed backup store " +
+                "(Android/data/<pkg>/files/backups). Running programs are stopped first. " +
+                "Shows up in tawc_backups_list and can be put back with tawc_restore; " +
+                "for an archive the user keeps, use tawc_export instead. Long-running: " +
+                "returns an op id unless wait=true.",
+            schema(
+                required = listOf("id"),
+                props = JSONObject()
+                    .put("id", prop("string", "Installation id to back up"))
+                    .put("name", prop("string", "Backup name / file stem (default: <id>-<date-time>)"))
+                    .put("note", prop("string", "Free-form note stored with the backup"))
+                    .put("wait", prop("boolean", "Block until the backup reaches a terminal state (default false)", default = false))
+                    .put("timeout_ms", prop("integer", "Wait timeout when wait=true (default 3600000)", default = 3600000)),
+            ),
+        ) { backup(it) },
+
+        tool(
+            "tawc_backups_list",
+            "List managed backups: name, size, creation time, source id/label/distro, " +
+                "note, and whether the archive is complete (a failed or interrupted run " +
+                "has no manifest).",
+        ) { backupsList() },
+
+        tool(
+            "tawc_restore",
+            "Restore a managed backup into a new installation slot, leaving the current " +
+                "one untouched until the copy is READY. Blocks by default (recovery should " +
+                "not be fire-and-forget). With replace=<id> the old installation is " +
+                "uninstalled only after the restore succeeded. The new slot gets its own " +
+                "id; use tawc_list_installations to see it.",
+            schema(
+                required = listOf("name"),
+                props = JSONObject()
+                    .put("name", prop("string", "Backup name from tawc_backups_list"))
+                    .put("id", prop("string", "Id for the restored installation (default: derived, made unique)"))
+                    .put("label", prop("string", "Display name (default: the backup's label)"))
+                    .put("replace", prop("string", "Installation id to uninstall after a successful restore"))
+                    .put("wait", prop("boolean", "Block until the restore finishes (default true)", default = true))
+                    .put("timeout_ms", prop("integer", "Restore timeout when wait=true (default 3600000)", default = 3600000))
+                    .put("uninstall_timeout_ms", prop("integer", "Timeout for the replace= uninstall (default 900000)", default = 900000)),
+            ),
+        ) { restore(it) },
+
+        tool(
+            "tawc_backup_delete",
+            "Delete one managed backup (archive and manifest).",
+            schema(
+                listOf("name"),
+                JSONObject().put("name", prop("string", "Backup name from tawc_backups_list")),
+            ),
+        ) { backupDelete(it) },
 
         tool(
             "tawc_list_installations",
@@ -447,6 +547,7 @@ class McpTools(private val context: Context) {
                     .put("address", McpRuntime.address() ?: ""),
             )
             .put("installations", store.list().size)
+            .put("backups", backupStore.list().length())
             .put("bootstrap_overrides", BootstrapOverrides.all(context).size)
     }
 
@@ -567,6 +668,396 @@ class McpTools(private val context: Context) {
         return merge(base, awaitOperation(opId, args.long("timeout_ms", 900_000L)))
     }
 
+    // ------------------------------------------------------ backup / export
+
+    /**
+     * `tawc_export` and `tawc_backup` share everything but the target
+     * and the record keeping: the service quiesces the distro, walks
+     * the host install dir (never through symlinks, so bind sources
+     * stay out) and writes a framed [me.phie.tawc.install.DistroArchive]
+     * to the stream we hand over through [JobStreams].
+     */
+    private fun exportDistro(args: JSONObject): JSONObject {
+        val inst = exportable(args.requireId())
+        val stem = args.str("name")?.let { backupStore.validateName(it) } ?: backupStore.newName(inst.id)
+        val explicitPath = args.str("path")
+        val target = when {
+            explicitPath != null -> {
+                val file = resolveExportPath(explicitPath)
+                ExportTarget(file.absolutePath, isUserVisible(file), file = file)
+            }
+            // Direct file is simpler and keeps the exact name; it needs
+            // all-files access, which the binds feature already asks
+            // for. Without it, contribute through MediaStore instead of
+            // dropping into an app-private dir the user cannot browse.
+            AllFilesAccess.granted() -> {
+                val file = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "TAWC/$stem${BackupStore.EXTENSION}",
+                )
+                ExportTarget(file.absolutePath, true, file = file)
+            }
+            else -> createMediaTarget(stem) ?: run {
+                val file = backupStore.archive(stem)
+                ExportTarget(file.absolutePath, false, file = file)
+            }
+        }
+        val opId = startExportJob(inst, target)
+        val base = JSONObject()
+            .put("started", true)
+            .put("op_id", opId)
+            .put("id", inst.id)
+            .put("archive", target.location)
+            .put("user_visible", target.userVisible)
+        if (target.uri != null) base.put("content_uri", target.uri.toString())
+        if (!args.bool("wait", false)) {
+            watchExport(opId, target, inst, null)
+            return base.put(
+                "hint",
+                "Poll tawc_operation with op_id; the file is only complete when it reports success.",
+            )
+        }
+        return merge(base, finishExport(opId, target, args.long("timeout_ms", 3_600_000), inst, null))
+    }
+
+    private fun backup(args: JSONObject): JSONObject {
+        val inst = exportable(args.requireId())
+        val name = args.str("name")?.let { backupStore.validateName(it) } ?: backupStore.newName(inst.id)
+        val file = backupStore.archive(name)
+        if (file.exists()) throw ToolException("backup '$name' already exists; pick another name")
+        val note = args.str("note")
+        val target = ExportTarget(file.absolutePath, false, file = file)
+        val opId = startExportJob(inst, target)
+        val base = JSONObject()
+            .put("started", true)
+            .put("op_id", opId)
+            .put("name", name)
+            .put("id", inst.id)
+            .put("archive", file.absolutePath)
+        if (!args.bool("wait", false)) {
+            watchExport(opId, target, inst, note)
+            return base.put(
+                "hint",
+                "Poll tawc_operation with op_id; the backup appears in tawc_backups_list once it succeeds.",
+            )
+        }
+        return merge(base, finishExport(opId, target, args.long("timeout_ms", 3_600_000), inst, note))
+    }
+
+    private fun backupsList(): JSONObject = JSONObject()
+        .put("dir", backupStore.dir.absolutePath)
+        .put("backups", backupStore.list())
+
+    private fun backupDelete(args: JSONObject): JSONObject {
+        val name = backupStore.validateName(args.str("name") ?: throw ToolException("name is required"))
+        return JSONObject().put("name", name).put("deleted", backupStore.delete(name))
+    }
+
+    private fun restore(args: JSONObject): JSONObject {
+        val name = backupStore.validateName(args.str("name") ?: throw ToolException("name is required"))
+        val archive = backupStore.archive(name)
+        if (!archive.isFile) throw ToolException("no backup '$name' (see tawc_backups_list)")
+        val meta = backupStore.readMeta(name)
+            ?: throw ToolException("backup '$name' has no manifest: it never finished (delete it with tawc_backup_delete)")
+        val expected = meta.optLong("bytes", -1L)
+        if (expected < 0 || expected != archive.length()) {
+            throw ToolException("backup '$name' is truncated (${archive.length()} of $expected bytes)")
+        }
+
+        val label = args.str("label") ?: meta.optString("label").takeIf { it.isNotBlank() }
+        val requestedId = args.str("id")
+        val id = requestedId?.also { requireValidId(it) }
+            ?: uniqueId(Installation.slugifyLabel(label ?: name) ?: "restore")
+        if (store.installationDir(id).exists()) {
+            throw ToolException("installation '$id' already exists; pass another id")
+        }
+        val replace = args.str("replace")?.also {
+            requireValidId(it)
+            if (store.load(it) == null) throw ToolException("no installation '$it' to replace")
+        }
+        val wait = args.bool("wait", true)
+        if (replace != null && !wait) {
+            throw ToolException("replace needs wait=true so the old install is removed only after a successful restore")
+        }
+
+        val opId = startImportJob(id, label, archive.absolutePath)
+        val base = JSONObject()
+            .put("started", true)
+            .put("op_id", opId)
+            .put("id", id)
+            .put("label", label ?: "")
+            .put("restored_from", name)
+        if (replace != null) base.put("replace", replace)
+        if (!wait) return base.put("hint", "Poll tawc_operation with op_id.")
+
+        val result = merge(base, awaitOperation(opId, args.long("timeout_ms", 3_600_000)))
+        if (!result.optBoolean("success")) return result
+        if (replace != null) {
+            InstallationService.startUninstall(context, replace)
+            result.put(
+                "replaced",
+                JSONObject()
+                    .put("id", replace)
+                    .put(
+                        "uninstall",
+                        awaitOperation("uninstall:$replace", args.long("uninstall_timeout_ms", 900_000)),
+                    ),
+            )
+        }
+        return result
+    }
+
+    private fun importArchive(args: JSONObject): JSONObject {
+        val spec = args.str("archive")
+            ?: throw ToolException("archive is required (absolute path or content:// URI)")
+        val label = args.str("label")
+        val requestedId = args.str("id")
+        val id = requestedId?.also { requireValidId(it) } ?: uniqueId(deriveImportBase(label, spec))
+        if (store.installationDir(id).exists()) {
+            throw ToolException("installation '$id' already exists; pass another id")
+        }
+        val opId = startImportJob(id, label, spec)
+        val base = JSONObject().put("started", true).put("op_id", opId).put("id", id)
+        if (!args.bool("wait", false)) {
+            return base.put("hint", "Poll tawc_operation with op_id, or call tawc_get_installation.")
+        }
+        return merge(base, awaitOperation(opId, args.long("timeout_ms", 1_800_000)))
+    }
+
+    private fun exportable(id: String): Installation {
+        val inst = store.load(id) ?: throw ToolException("no installation '$id'")
+        if (inst.state != Installation.State.READY) {
+            throw ToolException("installation '$id' is ${inst.state.name.lowercase()}, not ready")
+        }
+        if (inst.method != TawcrootMethod.KEY) {
+            throw ToolException("only tawcroot installations can be exported (method: ${inst.method})")
+        }
+        return inst
+    }
+
+    /**
+     * Where an export is written: a plain file (managed dir, all-files
+     * path) or a MediaStore Downloads row. The latter needs no storage
+     * permission and is visible in the Files app, but lives in a
+     * pending state until the export succeeds, so a cancellation or
+     * crash never surfaces a truncated archive to the user.
+     */
+    private data class ExportTarget(
+        val location: String,
+        val userVisible: Boolean,
+        val file: File? = null,
+        val uri: Uri? = null,
+    )
+
+    /** [InstallationService] owns the job; we only own the byte sink. */
+    private fun startExportJob(inst: Installation, target: ExportTarget): String {
+        val uri = target.uri
+        if (uri != null) {
+            return try {
+                InstallationService.startExport(context, inst.id, uri, null, false)
+                "export:${inst.id}"
+            } catch (t: Throwable) {
+                deleteTarget(target)
+                throw startFailure("export", t)
+            }
+        }
+        val file = target.file ?: throw ToolException("internal error: export target has neither a path nor a URI")
+        val parent = file.parentFile
+            ?: throw ToolException("target has no parent directory: ${file.absolutePath}")
+        if (!parent.isDirectory && !parent.mkdirs()) {
+            throw ToolException("cannot create ${parent.absolutePath}" + allFilesHint())
+        }
+        if (file.exists()) {
+            throw ToolException("refusing to overwrite ${file.absolutePath}; pick another name or delete it first")
+        }
+        val out = try {
+            FileOutputStream(file)
+        } catch (t: Throwable) {
+            throw ToolException("cannot write ${file.absolutePath}: ${t.message ?: t.javaClass.simpleName}" + allFilesHint())
+        }
+        val token = JobStreams.put(out)
+        return try {
+            InstallationService.startExport(context, inst.id, null, token, false)
+            "export:${inst.id}"
+        } catch (t: Throwable) {
+            runCatching { out.close() }
+            deleteTarget(target)
+            throw startFailure("export", t)
+        }
+    }
+
+    private fun createMediaTarget(stem: String): ExportTarget? {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "$stem${BackupStore.EXTENSION}")
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/zstd")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TAWC")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = runCatching {
+            context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        }.getOrNull() ?: return null
+        return ExportTarget(uri.toString(), true, uri = uri)
+    }
+
+    private fun publishTarget(target: ExportTarget, inst: Installation, note: String?) {
+        target.file?.let { recordIfManaged(it, inst, note) }
+        target.uri?.let { uri ->
+            runCatching {
+                context.contentResolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun deleteTarget(target: ExportTarget) {
+        target.file?.let { runCatching { it.delete() } }
+        target.uri?.let { uri -> runCatching { context.contentResolver.delete(uri, null, null) } }
+    }
+
+    private fun startImportJob(id: String, label: String?, spec: String): String {
+        val opId = "import:$id"
+        if (spec.startsWith("content://")) {
+            val uri = runCatching { Uri.parse(spec) }.getOrNull()
+                ?: throw ToolException("bad archive URI: $spec")
+            try {
+                InstallationService.startImport(context, id, label, uri, null)
+            } catch (t: Throwable) {
+                throw startFailure("import", t)
+            }
+            return opId
+        }
+        val file = resolveArchiveFile(spec)
+        if (!file.isFile) throw ToolException("archive not found: ${file.absolutePath}")
+        if (!file.canRead()) {
+            throw ToolException("archive is not readable: ${file.absolutePath}" + allFilesHint())
+        }
+        val input = try {
+            FileInputStream(file)
+        } catch (t: Throwable) {
+            throw ToolException("cannot open ${file.absolutePath}: ${t.message ?: t.javaClass.simpleName}")
+        }
+        val token = JobStreams.put(input)
+        try {
+            InstallationService.startImport(context, id, label, null, token)
+        } catch (t: Throwable) {
+            runCatching { input.close() }
+            throw startFailure("import", t)
+        }
+        return opId
+    }
+
+    private fun startFailure(what: String, t: Throwable): ToolException {
+        val fgs = t.javaClass.simpleName.contains("ForegroundServiceStartNotAllowed")
+        val hint = if (fgs) " — Android only allows this while TAWC is in the foreground; open it and retry" else ""
+        return ToolException("could not start the $what: ${t.message ?: t.javaClass.simpleName}$hint")
+    }
+
+    private fun finishExport(
+        opId: String,
+        target: ExportTarget,
+        timeoutMs: Long,
+        inst: Installation,
+        note: String?,
+    ): JSONObject {
+        val result = awaitOperation(opId, timeoutMs)
+        if (result.optBoolean("success")) publishTarget(target, inst, note) else deleteTarget(target)
+        return result
+    }
+
+    /**
+     * Detached completion handling for a non-blocking export: publishes
+     * the archive (and writes the backup manifest when it landed in the
+     * managed dir) on DONE, removes the partial target otherwise. The
+     * operation registry drops terminal ops, so nothing else gets a
+     * chance to do this.
+     */
+    private fun watchExport(opId: String, target: ExportTarget, inst: Installation, note: String?) {
+        Thread({
+            val result = awaitOperation(opId, 6 * 60 * 60 * 1000L)
+            if (result.optBoolean("success")) publishTarget(target, inst, note) else deleteTarget(target)
+        }, "tawc-mcp-export-watch").apply { isDaemon = true }.start()
+    }
+
+    /** A `tawc_export` that landed in the managed dir gets a manifest too. */
+    private fun recordIfManaged(target: File, inst: Installation, note: String?) {
+        if (target.parentFile?.canonicalFile != backupStore.dir.canonicalFile) return
+        val name = target.name.removeSuffix(BackupStore.EXTENSION)
+        if (runCatching { backupStore.validateName(name) }.isFailure) return
+        runCatching { backupStore.writeMeta(name, inst, note) }
+    }
+
+    private fun resolveExportPath(raw: String): File {
+        val file = File(raw)
+        if (!file.isAbsolute) {
+            throw ToolException("path must be absolute, e.g. /sdcard/Download/$raw")
+        }
+        val parent = file.parentFile ?: throw ToolException("path has no parent directory: $raw")
+        if (!parent.isDirectory && !parent.mkdirs()) {
+            throw ToolException("cannot create ${parent.absolutePath}" + allFilesHint())
+        }
+        if (!parent.canWrite()) {
+            throw ToolException("not writable: ${parent.absolutePath}" + allFilesHint())
+        }
+        if (file.isDirectory) throw ToolException("path is a directory: $raw")
+        return file
+    }
+
+    private fun resolveArchiveFile(spec: String): File {
+        val file = File(spec)
+        return if (file.isAbsolute) file else File(backupStore.dir, spec)
+    }
+
+    private fun deriveImportBase(label: String?, spec: String): String {
+        label?.let { Installation.slugifyLabel(it) }?.let { return it }
+        val fileName = if (spec.startsWith("content://")) {
+            runCatching { Uri.parse(spec).lastPathSegment }.getOrNull() ?: "import"
+        } else {
+            File(spec).name
+        }
+        val stem = fileName
+            .removeSuffix(".tawc.tar.zst")
+            .removeSuffix(".tar.zst")
+            .removeSuffix(".tar.gz")
+            .removeSuffix(".tar.xz")
+            .removeSuffix(".tgz")
+        return Installation.slugifyLabel(stem) ?: "import"
+    }
+
+    /** [base] if free, else `<base>-2`, `<base>-3`, … within the 32-char id limit. */
+    private fun uniqueId(base: String): String {
+        val trimmed = base.take(32).trimEnd('-', '_').ifEmpty { "import" }
+        if (!store.installationDir(trimmed).exists()) return trimmed
+        for (n in 2..999) {
+            val suffix = "-$n"
+            val candidate = trimmed.take(32 - suffix.length).trimEnd('-', '_') + suffix
+            if (!store.installationDir(candidate).exists()) return candidate
+        }
+        throw ToolException("could not find a free installation id based on '$base'")
+    }
+
+    private fun requireValidId(id: String) {
+        if (!Installation.isValidId(id)) {
+            throw ToolException("invalid id '$id' (allowed: ^[a-z0-9][a-z0-9_-]{0,31}$)")
+        }
+    }
+
+    private fun allFilesHint(): String =
+        if (AllFilesAccess.granted()) {
+            ""
+        } else {
+            " (grant All files access, or use the app backup dir ${backupStore.dir.absolutePath})"
+        }
+
+    private fun isUserVisible(file: File): Boolean {
+        val path = file.absolutePath
+        return path.startsWith(Environment.getExternalStorageDirectory().absolutePath) &&
+            !path.contains("/Android/data/")
+    }
+
     private fun awaitOperation(opId: String, timeoutMs: Long): JSONObject {
         val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(1_000, 7_200_000)
         var op = OperationsRegistry.get(opId)
@@ -585,26 +1076,22 @@ class McpTools(private val context: Context) {
                 .put("success", false)
                 .put("error", "operation '$opId' never appeared (rejected before start?)"))
         }
+        // The registry drops a terminal op immediately, and a 400 ms
+        // poll can miss the DONE -> unregister window. Keep the last
+        // Operation reference: its StateFlow retains the terminal
+        // stage after the registry forgets the id (the log screen
+        // relies on the same thing).
+        var last: me.phie.tawc.ops.Operation = op
         var logTail: List<String> = emptyList()
         var stage = me.phie.tawc.ops.OperationStage.IDLE
         var message = ""
         while (true) {
             val current = OperationsRegistry.get(opId)
-            if (current == null) {
-                // Unregistered between polls. If we already saw a
-                // terminal stage the loop would have returned; reaching
-                // here means the op vanished while still non-terminal.
-                return remember(opId, JSONObject()
-                    .put("op_id", opId)
-                    .put("finished", true)
-                    .put("success", false)
-                    .put("stage", stage.name)
-                    .put("message", "operation left the registry without a terminal status: $message")
-                    .put("log_tail", JSONArray(logTail.takeLast(80))))
-            }
-            logTail = current.log.replayCache
-            stage = current.progress.value.stage
-            message = current.progress.value.message
+            if (current != null) last = current
+            val source = current ?: last
+            logTail = source.log.replayCache
+            stage = source.progress.value.stage
+            message = source.progress.value.message
             if (stage.isTerminal) {
                 return remember(opId, JSONObject()
                     .put("op_id", opId)
@@ -612,6 +1099,15 @@ class McpTools(private val context: Context) {
                     .put("success", stage == me.phie.tawc.ops.OperationStage.DONE)
                     .put("stage", stage.name)
                     .put("message", message)
+                    .put("log_tail", JSONArray(logTail.takeLast(80))))
+            }
+            if (current == null) {
+                return remember(opId, JSONObject()
+                    .put("op_id", opId)
+                    .put("finished", true)
+                    .put("success", false)
+                    .put("stage", stage.name)
+                    .put("message", "operation left the registry without a terminal status: $message")
                     .put("log_tail", JSONArray(logTail.takeLast(80))))
             }
             if (System.currentTimeMillis() > deadline) {

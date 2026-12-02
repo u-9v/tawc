@@ -202,8 +202,9 @@ class McpActivity : AppCompatActivity() {
                     }
 
                     The server speaks JSON-RPC 2.0 (MCP 2025-06-18) and exposes
-                    28 tawc_* tools: install/uninstall, exec, files, mirrors,
-                    package install, launcher apps, settings, URL probing.
+                    34 tawc_* tools: install/uninstall, exec, files, mirrors,
+                    package install, launcher apps, settings, URL probing,
+                    backup/export/import/restore.
                 """.trimIndent()
             },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),

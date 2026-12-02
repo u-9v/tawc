@@ -65,7 +65,7 @@ Per-component attribution for everything bundled in the app is in-app under Sett
 <!-- TAWC-MCP-BEGIN -->
 ## MCP fork
 
-This fork adds an in-app MCP server so an AI agent can install, inspect and repair
-Linux environments (including dead mirror links) over a local, token-protected port.
-See [MCP.md](MCP.md) and the `mcp` branch.
+This fork adds an in-app MCP server so an AI agent can install, inspect, back up,
+restore and repair Linux environments (including dead mirror links) over a local,
+token-protected port. See [MCP.md](MCP.md) and the `mcp` branch.
 <!-- TAWC-MCP-END -->
