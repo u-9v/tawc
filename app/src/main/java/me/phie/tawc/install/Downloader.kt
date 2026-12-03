@@ -6,6 +6,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.URL
+import me.phie.tawc.hotfix.Hotfix
 
 /**
  * Tiny HTTP downloader. Streams to disk, reports progress every ~256 KiB,
@@ -33,8 +34,12 @@ object Downloader {
         dest: File,
         onProgress: (Long, Long?) -> Unit = { _, _ -> },
     ) {
+        // Runtime repair rules may redirect a dead/blocked mirror. The
+        // rewrite happens before the HEAD so the size check and the
+        // resume/cache logic all see the same URL the GET will use.
+        val effectiveUrl = Hotfix.rewriteUrl(url)
         val (resolvedUrl, contentLength) = try {
-            head(url)
+            head(effectiveUrl)
         } catch (e: java.io.IOException) {
             // HEAD failed (likely DNS / network). If we already have a
             // non-empty cache, trust it — the integrity layer

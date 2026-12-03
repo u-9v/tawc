@@ -19,6 +19,8 @@ import java.util.concurrent.TimeUnit
 import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.PointerEmulation
 import me.phie.tawc.Settings
+import me.phie.tawc.hotfix.Hotfix
+import me.phie.tawc.hotfix.HotfixType
 import me.phie.tawc.install.AllFilesAccess
 import me.phie.tawc.install.BootstrapVerification
 import me.phie.tawc.install.EnabledMethods
@@ -490,6 +492,98 @@ class McpTools(private val context: Context) {
                     .put("all", prop("boolean", "Clear every override (default false)", default = false)),
             ),
         ) { overrideClear(it) },
+
+        // ------------------------------------------------- runtime hotfix
+        // Rules that change the running app's behaviour without a
+        // rebuild: URL rewrites/statics for fetches it would otherwise
+        // fail, and shell snippets around guest commands. See
+        // me.phie.tawc.hotfix.Hotfix.
+
+        tool(
+            "tawc_hotfix_status",
+            "Show the runtime repair rule file (path, mtime, counts by type, hit " +
+                "counters). Rules are hot-reloaded from app storage, so an edit takes " +
+                "effect on the next fetch or command without a rebuild or restart.",
+        ) { HotfixTools.status(context) },
+
+        tool(
+            "tawc_hotfix_list",
+            "List runtime repair rules with their regex, payload and hit count.",
+            schema(
+                props = JSONObject()
+                    .put(
+                        "type",
+                        prop(
+                            "string",
+                            "Filter by rule type",
+                            enumValues = HotfixType.values().map { it.key },
+                        ),
+                    ),
+            ),
+        ) { HotfixTools.list(context, it) },
+
+        tool(
+            "tawc_hotfix_set",
+            "Add or replace a runtime repair rule. Types: url_rewrite (regex over a " +
+                "URL, needs replace; \$0 is the matched URL), url_static (regex over a " +
+                "URL, needs body — returned instead of fetching), exec_pre / exec_post " +
+                "(regex over a guest command, needs script — run inside the rootfs " +
+                "before/after it). Use tawc_hotfix_test first. Rewrites never weaken " +
+                "bootstrap integrity: the tarball is still checked against its " +
+                "SHA-256/PGP signature.",
+            schema(
+                required = listOf("id", "type", "match"),
+                props = JSONObject()
+                    .put("id", prop("string", "Rule id, ^[a-z0-9][a-z0-9._-]{0,63}$"))
+                    .put("type", prop("string", "Rule type", enumValues = HotfixType.values().map { it.key }))
+                    .put("match", prop("string", "Java regex matched against the URL or command"))
+                    .put("replace", prop("string", "url_rewrite: replacement; \$0 = whole match, \$1.. = groups"))
+                    .put("body", prop("string", "url_static: response text to return instead of fetching"))
+                    .put("script", prop("string", "exec_pre/exec_post: shell snippet run inside the rootfs"))
+                    .put("note", prop("string", "Why the rule exists (kept in the file for audit)"))
+                    .put("enabled", prop("boolean", "Disable without deleting (default true)", default = true)),
+            ),
+        ) { HotfixTools.set(context, it) },
+
+        tool(
+            "tawc_hotfix_delete",
+            "Delete one runtime repair rule by id, or every rule with all=true.",
+            schema(
+                props = JSONObject()
+                    .put("id", prop("string", "Rule id (omit with all=true)"))
+                    .put("all", prop("boolean", "Delete every rule (default false)", default = false)),
+            ),
+        ) { HotfixTools.delete(context, it) },
+
+        tool(
+            "tawc_hotfix_test",
+            "Dry-run the repair rules against a URL and/or a guest command: reports " +
+                "which rules match and the exact effective URL or wrapped command. " +
+                "No network, no exec — use it to prove a rule before retrying the " +
+                "operation that failed.",
+            schema(
+                props = JSONObject()
+                    .put("url", prop("string", "URL to run through url_rewrite/url_static"))
+                    .put("command", prop("string", "Guest command to run through exec_pre/exec_post")),
+            ),
+        ) { HotfixTools.test(context, it) },
+
+        tool(
+            "tawc_fetch",
+            "Download a URL from the app process into app storage, applying the runtime " +
+                "repair rewrites first, and return the local path plus SHA-256. Use it " +
+                "when a compiled-in resolver fetches an unreachable URL that no rewrite " +
+                "can fix: fetch the artefact here, then hand the path to tawc_import " +
+                "(a plain rootfs tarball imports as a custom distro).",
+            schema(
+                required = listOf("url"),
+                props = JSONObject()
+                    .put("url", prop("string", "http(s) URL to download"))
+                    .put("dest", prop("string", "Absolute path, or a path under filesDir (default fetch/<name>)"))
+                    .put("sha256", prop("string", "Expected SHA-256; a mismatch deletes the file and fails"))
+                    .put("timeout_ms", prop("integer", "Read timeout in ms (default 600000)", default = 600000)),
+            ),
+        ) { HotfixTools.fetch(context, it) },
     )
 
     private fun tool(
@@ -1175,7 +1269,9 @@ class McpTools(private val context: Context) {
         val timeout = args.long("timeout_ms", 120_000).coerceIn(1_000, 1_800_000)
 
         val started = System.currentTimeMillis()
-        val proc = UserRootfsSession.startInside(context, method, rootfs.absolutePath, command)
+        val proc = UserRootfsSession.startInside(
+            context, method, rootfs.absolutePath, Hotfix.wrapCommand(command),
+        )
         val out = StringBuilder()
         val err = StringBuilder()
         val tOut = drain(proc.inputStream, out, MAX_OUTPUT)
@@ -1360,13 +1456,20 @@ class McpTools(private val context: Context) {
         val timeout = args.long("timeout_ms", 15_000).coerceIn(1_000, 120_000).toInt()
         val checkBody = args.bool("check_body", false)
         val started = System.currentTimeMillis()
-        var result = probeOnce(url, if (checkBody) "GET" else "HEAD", timeout, checkBody)
+        // Probe what the app would actually fetch, not the URL the
+        // caller typed: a hotfix url_rewrite is invisible otherwise, and
+        // "the mirror works but the install still fails" is exactly the
+        // confusion this tool exists to prevent.
+        val effective = Hotfix.rewriteUrl(url)
+        var result = probeOnce(effective, if (checkBody) "GET" else "HEAD", timeout, checkBody)
         val status = result.optInt("status", -1)
         // A fair number of mirrors reject HEAD but serve GET normally.
         // Retry with a one-byte range before declaring the link dead.
         if (!checkBody && (status == 403 || status == 405 || status == 501)) {
-            result = probeOnce(url, "GET", timeout, true).put("head_rejected", true)
+            result = probeOnce(effective, "GET", timeout, true).put("head_rejected", true)
         }
+        result.put("requested_url", url)
+        if (effective != url) result.put("hotfix_url", effective)
         return result.put("duration_ms", System.currentTimeMillis() - started)
     }
 

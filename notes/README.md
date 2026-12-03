@@ -29,6 +29,7 @@ Start here when looking for durable project context. `AGENTS.md` keeps only alwa
 - [remote-access.md](remote-access.md) - ssh into a distro from anywhere via the sshyeet.com relay: Rust client (`remote/`), trust model, protocol, tests.
 - [multi-activity.md](multi-activity.md) - one-Android-task-per-window design and implementation notes.
 - [task-icons-window-index.md](task-icons-window-index.md) - task recents icons/labels and Kotlin open-window metadata mirror.
+- [mcp-hotfix.md](mcp-hotfix.md) - runtime repair rules (`url_rewrite`/`url_static`/`exec_pre`/`exec_post`): fix the running app over MCP without a rebuild.
 
 ## Graphics Backends
 

@@ -318,7 +318,13 @@ class McpServer(
                     "plus signature_url or sha256 to tawc_install; the override persists. " +
                     "Before a risky change call tawc_backup, and put it back with tawc_restore; " +
                     "tawc_export/tawc_import move a distro to and from a user-visible archive. " +
-                    "Long operations return an op_id: poll tawc_operation or use wait=true.",
+                    "Long operations return an op_id: poll tawc_operation or use wait=true. " +
+                    "When a failure is about a URL the app cannot reach or a guest file that " +
+                    "must be corrected first, repair it at runtime instead of waiting for a " +
+                    "build: tawc_hotfix_test the URL/command, then tawc_hotfix_set a " +
+                    "url_rewrite / url_static / exec_pre / exec_post rule and retry — rules " +
+                    "live outside the APK and are hot-reloaded. tawc_fetch downloads an " +
+                    "artefact into app storage when no rewrite can make the URL reachable.",
             )
     }
 

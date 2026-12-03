@@ -3,6 +3,7 @@ package me.phie.tawc
 import android.app.Application
 import android.util.Log
 import me.phie.tawc.compositor.CompositorService
+import me.phie.tawc.hotfix.Hotfix
 import me.phie.tawc.install.BootstrapCache
 import me.phie.tawc.install.InstallationStore
 import me.phie.tawc.install.RootfsTmpSweeper
@@ -34,6 +35,11 @@ class TawcApplication : Application() {
         // code (RootfsEnv on the broker thread, etc.) can read settings
         // without a Context handle. Cheap (memory-mapped pref file).
         Settings.init(this)
+        // Runtime repair rules (files/hotfix/rules.json): installed
+        // unconditionally so an install started from the UI is fixed by
+        // the same rules as one driven over MCP. Reading is lazy and
+        // fault-tolerant — no file means no behaviour change.
+        Hotfix.install(this)
         // MCP server (AI access): starts only when the user enabled it,
         // on the loopback port saved in tawc-mcp. No-op otherwise.
         McpSettings.init(this)

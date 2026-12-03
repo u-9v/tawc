@@ -93,6 +93,21 @@ jobs:
             || fail "release application-id suffix (coexistence) is gone"
           grep -q '\${appLabel}' app/src/main/AndroidManifest.xml \
             || fail "manifest label placeholder is gone"
+          # Runtime repair layer: rules-only, five one-line call-site hooks.
+          test -f app/src/main/java/me/phie/tawc/hotfix/Hotfix.kt \
+            || fail "hotfix/Hotfix.kt disappeared"
+          test -f app/src/main/java/me/phie/tawc/mcp/HotfixTools.kt \
+            || fail "mcp/HotfixTools.kt disappeared"
+          grep -q 'Hotfix.install' app/src/main/java/me/phie/tawc/TawcApplication.kt \
+            || fail "TawcApplication no longer installs the hotfix rules"
+          grep -q 'Hotfix.rewriteUrl' app/src/main/java/me/phie/tawc/install/Downloader.kt \
+            || fail "Downloader no longer applies url_rewrite"
+          grep -q 'Hotfix.staticBody' app/src/main/java/me/phie/tawc/install/distro/debian/DebianDockerResolver.kt \
+            || fail "Debian resolver no longer applies url_static"
+          grep -q 'Hotfix.wrapCommand' app/src/main/java/me/phie/tawc/mcp/McpTools.kt \
+            || fail "tawc_exec no longer applies exec hooks"
+          grep -q 'tawc_hotfix_set' app/src/main/java/me/phie/tawc/mcp/McpTools.kt \
+            || fail "hotfix tools are gone from the registry"
           echo "MCP integration intact"
 
       - name: Push mirror and fork

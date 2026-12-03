@@ -4,6 +4,7 @@ import me.phie.tawc.install.BootstrapFormat
 import me.phie.tawc.install.BootstrapVerification
 import me.phie.tawc.install.MirrorProxy
 import me.phie.tawc.install.distro.TarballBootstrap
+import me.phie.tawc.hotfix.Hotfix
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -70,7 +71,19 @@ internal object DebianDockerResolver {
     }
 
     private fun downloadText(url: String, githubApi: Boolean = false): String {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        // Two runtime-repair hooks, because this resolver is the one
+        // place in the pipeline that *must* reach GitHub: the commit
+        // lookup and the OCI manifest are both on raw/api.github.com,
+        // which are unreachable from networks that reset those hosts.
+        //  - url_static: serve a known answer (a commit SHA) without a
+        //    request at all;
+        //  - url_rewrite: funnel the request through a mirror that the
+        //    device can actually reach.
+        // Neither weakens integrity: the tarball this resolver returns
+        // is still verified against the SHA-256 from the manifest.
+        Hotfix.staticBody(url)?.let { return it }
+        val effectiveUrl = Hotfix.rewriteUrl(url)
+        val conn = (URL(effectiveUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 30_000
             instanceFollowRedirects = true
