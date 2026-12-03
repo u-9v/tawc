@@ -125,7 +125,7 @@ android {
         // build can call itself something else in the launcher.
         manifestPlaceholders["appLabel"] = "@string/app_name"
         // Plain release counter, single source of truth; see notes/release.md.
-        versionName = "7"
+        versionName = "8"
         versionCode = versionName!!.toInt()
         ndk {
             abiFilters.addAll(tawcAbis)

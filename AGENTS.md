@@ -3,6 +3,7 @@ Tess's Android Wayland Compositor (TAWC) is an Android app plus rootfs/build scr
 ## Quick Reference
 - Build APK: `scripts/build-app.sh`
 - Build/install/launch: `scripts/app-build-install.sh` (`--no-build`, `--no-launch` supported)
+- Launch an installed package: `adb shell am start -n <pkg>/me.phie.tawc.MainActivity`. Never launch with `adb shell monkey`: it injects a rotation event that turns the phone's auto-rotate on.
 - App IDs: debug/dev iteration uses `me.phie.tawc.dev` ("TAWC (dev)", purple icon), the default for every build/test script; release builds the user signs are `me.phie.tawc`. Don't override with `TAWC_PACKAGE=me.phie.tawc` unless asked. See [notes/building.md](notes/building.md) ("App IDs").
 - Compositor Rust check: use the Android build path (`scripts/build-app.sh` or Gradle app tasks). Do **not** run host `cargo check --manifest-path compositor/Cargo.toml`; `ndk-sys` only compiles for Android.
 - Run in rootfs: `scripts/rootfs-run.sh '<command>'` or interactive with no command
@@ -36,8 +37,8 @@ Tess's Android Wayland Compositor (TAWC) is an Android app plus rootfs/build scr
 ## Releases
 - Full process: [notes/release.md](notes/release.md). Versions are a plain counter (`1`, `2`, …); `versionName` in `app/build.gradle.kts` is the single source, `versionCode` derives from it.
 - The fdroiddata submission MR is fdroid/fdroiddata!49349; read its comments via GitLab's anonymous GraphQL API, not REST or WebFetch. See [notes/building.md](notes/building.md) ("Working on the fdroiddata recipe").
-- Release APKs are built in F-Droid's buildserver image (`scripts/fdroid/prepare.sh release` + `run.sh`), not on this machine, so F-Droid's rebuild of the tag reproduces them byte for byte and ships our signature. See [notes/reproducible-builds.md](notes/reproducible-builds.md).
-- When asked to prep a release: bump the version, draft release notes, write the F-Droid changelog and run `scripts/check-version-sync.sh` (nothing else in the repo should name the version statically), commit `release: vN`, run the container release build and a determinism spot-check, tag `vN` (no push), then hand off — signing runs as the key-owning user where Claude is unavailable, so `sudo` the unsigned APK into `/home/code/tawc/`, tell the user to sign it there, then `sudo` the signed `tawc-vN.apk` back for the remaining publish steps (see the notes).
+- Release APKs are built in a local copy of F-Droid's buildserver VM setup (`scripts/fdroid/build.sh release`), not directly on this machine, so F-Droid's rebuild of the tag reproduces them byte for byte and ships our signature. See [notes/reproducible-builds.md](notes/reproducible-builds.md).
+- When asked to prep a release: bump the version, draft release notes, write the F-Droid changelog and run `scripts/check-version-sync.sh` (nothing else in the repo should name the version statically), commit `release: vN`, run the rig's release build, tag `vN` (no push), then hand off — signing runs as the key-owning user where Claude is unavailable, so `sudo` the unsigned APK into `/home/code/tawc/`, tell the user to sign it there, then `sudo` the signed `tawc-vN.apk` back for the remaining publish steps (see the notes).
 
 ## Issues
 - Issues live in `issues/`. Do not solve them unless asked or the fix falls out of current work.
