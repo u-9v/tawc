@@ -231,7 +231,7 @@ object HotfixTools {
                     (http.errorStream ?: http.inputStream)?.use {
                         String(it.readBytes(), Charsets.UTF_8).take(400)
                     }
-                }.getOrDefault("")
+                }.getOrNull().orEmpty()
                 throw ToolException("HTTP $code from $effective${if (body.isBlank()) "" else ": $body"}")
             }
             val digest = MessageDigest.getInstance("SHA-256")
