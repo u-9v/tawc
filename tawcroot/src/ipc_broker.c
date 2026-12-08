@@ -50,7 +50,6 @@ TAWCROOT_FRAME_CAP_EXEMPT
 #define EPOLLHUP_ 0x10
 #define EPOLLERR_ 0x8
 #define CLOCK_REALTIME_ 0
-#define IPC_64_ 0x0100
 
 /* struct epoll_event: packed on x86_64 only. */
 struct b_epev {
@@ -191,6 +190,7 @@ struct proc {
 static struct conn *g_conns;   /* [MAX_CONNS], by slot */
 static struct proc *g_procs;   /* [MAX_PROCS] */
 static int g_nconns;
+static int g_conn_hi;      /* slots below this may be in use */
 static long g_nobjects;
 static int g_epfd, g_listen = -1;
 
@@ -214,7 +214,7 @@ static struct proc *proc_find(int tgid, int create)
 static void wake_all(int kind, int idx)
 {
 	static const uint64_t one = 1;
-	for (int i = 0; i < MAX_CONNS && g_nconns; i++) {
+	for (int i = 0; i < g_conn_hi; i++) {
 		struct conn *c = &g_conns[i];
 		if (!c->used) continue;
 		for (int s = 0; s < WAKE_SLOTS; s++) {
@@ -288,6 +288,12 @@ static void perm_out(struct ipc64_perm *o, const struct kperm *p)
 	o->cgid = p->cgid;
 	o->mode = (__kernel_mode_t)p->mode;
 	o->seq = p->seq;
+}
+
+/* ipc_update_perm: (uid_t)-1 / (gid_t)-1 are invalid ids. */
+static int perm_valid(const struct ipc64_perm *in)
+{
+	return in->uid != 0xffffffffu && in->gid != 0xffffffffu;
 }
 
 static void perm_set(struct kperm *p, const struct ipc64_perm *in)
@@ -365,7 +371,7 @@ static long msgget(const struct caller *cl, long key, long flags)
 		}
 		if (!(flags & IPC_CREAT)) return TAWC_ENOENT;
 	}
-	for (int i = 0; i < IPC_MNI; i++) {
+	for (int i = 0; i < IPC_MSGMNI; i++) {
 		struct msq *q = &g_msq[i];
 		if (q->used) continue;
 		bzero_(q, sizeof *q);
@@ -444,8 +450,9 @@ static long msgrcv(struct conn *c, const struct caller *cl,
 		else if (type > 0)
 			hit = (flags & MSG_EXCEPT_) ? m->mtype != type
 						    : m->mtype == type;
-		else
-			hit = m->mtype <= -type &&
+		else    /* type < 0, LONG_MIN included: mtype >= 1 */
+			hit = (unsigned long)m->mtype <=
+				      0UL - (unsigned long)type &&
 			      (!found || m->mtype < found->mtype);
 		if (!hit) continue;
 		if (type < 0 && !(flags & MSG_COPY_)) {
@@ -463,6 +470,9 @@ static long msgrcv(struct conn *c, const struct caller *cl,
 	}
 	if ((long)found->len > size && !(flags & MSG_NOERROR_))
 		return TAWC_E2BIG;
+	/* copy_msg: a copy never truncates. */
+	if ((flags & MSG_COPY_) && (long)found->len > size)
+		return TAWC_EINVAL;
 	size_t take = (long)found->len > size ? (size_t)size : found->len;
 	bcopy_(out, &found->mtype, sizeof(long));
 	bcopy_(out + sizeof(long), found->text, take);
@@ -493,11 +503,13 @@ static long msgctl(const struct caller *cl, const struct ipc_req *rq,
 		   const char *data, char *out, size_t *out_len)
 {
 	long id = rq->a[0];
-	long cmd = rq->a[1] & ~IPC_64_;
+	long cmd = rq->a[1];
+	/* 64-bit kernels take no IPC_64 flag (EINVAL as an unknown cmd). */
+	if (id < 0 || cmd < 0) return TAWC_EINVAL;
 	if (cmd == IPC_INFO || cmd == MSG_INFO) {
 		struct msginfo mi;
 		bzero_(&mi, sizeof mi);
-		mi.msgmni = IPC_MNI;
+		mi.msgmni = IPC_MSGMNI;
 		mi.msgmax = IPC_MSGMAX;
 		mi.msgmnb = IPC_MSGMNB;
 		mi.msgssz = 16;
@@ -514,7 +526,8 @@ static long msgctl(const struct caller *cl, const struct ipc_req *rq,
 			mi.msgmap = nm;
 			mi.msgtql = nb;
 		} else {
-			mi.msgpool = 1 << 15;
+			/* MSGPOOL, MSGMAP, MSGTQL (uapi/linux/msg.h) */
+			mi.msgpool = IPC_MSGMNI * IPC_MSGMNB / 1024;
 			mi.msgmap = IPC_MSGMNB;
 			mi.msgtql = IPC_MSGMNB;
 		}
@@ -559,6 +572,7 @@ static long msgctl(const struct caller *cl, const struct ipc_req *rq,
 		struct msqid64_ds ds;
 		bcopy_(&ds, data, sizeof ds);
 		if (!owner_ok(cl, &q->perm)) return TAWC_EPERM;
+		if (!perm_valid(&ds.msg_perm)) return TAWC_EINVAL;
 		if (ds.msg_qbytes > IPC_MSGMNB && !capable(cl))
 			return TAWC_EPERM;
 		q->qbytes = ds.msg_qbytes;
@@ -631,7 +645,7 @@ static long semget(const struct caller *cl, long key, long nsems, long flags)
 	}
 	if (nsems == 0) return TAWC_EINVAL;
 	if (g_sem_total + nsems > IPC_SEMMNS) return TAWC_ENOSPC;
-	for (int i = 0; i < IPC_MNI; i++) {
+	for (int i = 0; i < IPC_SEMMNI; i++) {
 		struct semset *ss = &g_sem[i];
 		if (ss->used) continue;
 		bzero_(ss, sizeof *ss);
@@ -744,7 +758,7 @@ static long semop_(struct conn *c, const struct caller *cl,
 static long sem_waiters(int ix)
 {
 	long n = 0;
-	for (int i = 0; i < MAX_CONNS; i++) {
+	for (int i = 0; i < g_conn_hi; i++) {
 		if (!g_conns[i].used) continue;
 		for (int s = 0; s < WAKE_SLOTS; s++)
 			n += g_conns[i].w[s].kind == K_SEM &&
@@ -756,12 +770,13 @@ static long sem_waiters(int ix)
 static long semctl_(const struct caller *cl, const struct ipc_req *rq,
 		    const char *data, char *out, size_t *out_len)
 {
-	long id = rq->a[0], num = rq->a[1], cmd = rq->a[2] & ~IPC_64_;
+	long id = rq->a[0], num = rq->a[1], cmd = rq->a[2];
 	long val = rq->a[3];
+	if (id < 0 || cmd < 0) return TAWC_EINVAL;
 	if (cmd == IPC_INFO || cmd == SEM_INFO) {
 		struct seminfo si;
 		bzero_(&si, sizeof si);
-		si.semmni = IPC_MNI;
+		si.semmni = IPC_SEMMNI;
 		si.semmns = IPC_SEMMNS;
 		si.semmsl = IPC_SEMMSL;
 		si.semopm = IPC_SEMOPM;
@@ -813,6 +828,7 @@ static long semctl_(const struct caller *cl, const struct ipc_req *rq,
 		if (!owner_ok(cl, &ss->perm)) return TAWC_EPERM;
 		struct semid64_ds ds;
 		bcopy_(&ds, data, sizeof ds);
+		if (!perm_valid(&ds.sem_perm)) return TAWC_EINVAL;
 		perm_set(&ss->perm, &ds.sem_perm);
 		ss->ctime = now_sec();
 		return 0;
@@ -1046,7 +1062,8 @@ static long shm_inherit(const struct caller *cl, const struct ipc_req *rq,
 static long shmctl_(const struct caller *cl, const struct ipc_req *rq,
 		    const char *data, char *out, size_t *out_len)
 {
-	long id = rq->a[0], cmd = rq->a[1] & ~IPC_64_;
+	long id = rq->a[0], cmd = rq->a[1];
+	if (id < 0 || cmd < 0) return TAWC_EINVAL;
 	if (cmd == IPC_INFO) {
 		struct shminfo64 si;
 		bzero_(&si, sizeof si);
@@ -1110,6 +1127,7 @@ static long shmctl_(const struct caller *cl, const struct ipc_req *rq,
 		if (!owner_ok(cl, &sg->perm)) return TAWC_EPERM;
 		struct shmid64_ds ds;
 		bcopy_(&ds, data, sizeof ds);
+		if (!perm_valid(&ds.shm_perm)) return TAWC_EINVAL;
 		perm_set(&sg->perm, &ds.shm_perm);
 		sg->ctime = now_sec();
 		return 0;
@@ -1438,6 +1456,7 @@ static void conn_accept(void)
 			continue;
 		}
 		struct conn *c = &g_conns[slot];
+		if (slot >= g_conn_hi) g_conn_hi = slot + 1;
 		bzero_(c, sizeof *c);
 		c->used = 1;
 		c->fd = (int)fd;

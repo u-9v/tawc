@@ -28,7 +28,6 @@
 #include "sysnr.h"
 #include "usercopy.h"
 
-#define IPC_64_ 0x0100
 #define CLONE_VM_ 0x100
 
 void tawcroot_socket_after_fork(void);
@@ -70,7 +69,14 @@ static long do_msgsnd(ucontext_t *uc, const tawcroot_syscall_args *x,
 		      int retry)
 {
 	long id = x->a, sz = x->c, flg = x->d;
-	if (sz < 0 || sz > IPC_MSGMAX || id < 0) return TAWC_EINVAL;
+	/* The kernel's order: read mtype, check sizes and mtype, then
+	 * the body. */
+	long mtype;
+	if (tawc_copy_from_guest(&mtype, sizeof mtype,
+				 (const void *)(uintptr_t)x->b) < 0)
+		return TAWC_EFAULT;
+	if (sz < 0 || sz > IPC_MSGMAX || id < 0 || mtype < 1)
+		return TAWC_EINVAL;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *buf = scratch->buf[0];
 	_Static_assert(sizeof scratch->buf >= IPC_MSGMAX + sizeof(long),
@@ -142,7 +148,7 @@ static long handle_msgrcv(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long handle_msgctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long cmd = args->b & ~IPC_64_;
+	long cmd = args->b;
 	void *gbuf = (void *)(uintptr_t)args->c;
 	struct msqid64_ds ds;
 	const void *in = 0;
@@ -272,7 +278,7 @@ static long sem_nsems(long id)
 static long handle_semctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long id = args->a, num = args->b, cmd = args->c & ~IPC_64_;
+	long id = args->a, num = args->b, cmd = args->c;
 	long arg = args->d;
 	void *gp = (void *)(uintptr_t)arg;
 	struct ipc_rep rep;
@@ -467,7 +473,7 @@ static long handle_shmdt(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long handle_shmctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long cmd = args->b & ~IPC_64_;
+	long cmd = args->b;
 	void *gp = (void *)(uintptr_t)args->c;
 	const int64_t a[6] = { args->a, cmd, 0, 0, 0, 0 };
 	struct ipc_rep rep;

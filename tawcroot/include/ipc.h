@@ -19,11 +19,13 @@
 
 /* Limits, the kernel's defaults (ipc/util.h, include/uapi/linux/msg.h,
  * sem.h, shm.h). */
-#define IPC_MNI       32768   /* ids per kind; also the seq multiplier */
+#define IPC_MNI       32768   /* id slots per kind; the seq multiplier */
+#define IPC_MSGMNI    32000
+#define IPC_SEMMNI    32000
 #define IPC_MSGMAX    8192
 #define IPC_MSGMNB    16384
 #define IPC_SEMMSL    32000
-#define IPC_SEMMNS    (IPC_SEMMSL * IPC_MNI)
+#define IPC_SEMMNS    (IPC_SEMMSL * IPC_SEMMNI)
 #define IPC_SEMOPM    500
 #define IPC_SEMVMX    32767
 #define IPC_SEMAEM    IPC_SEMVMX

@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 
+#include "ipc.h"
 #include "rootfs_helpers.h"
 
 #ifndef TAWCROOT_TEST_TMPDIR
@@ -79,14 +80,14 @@ static int run_tawcroot(const char *c, const char *arg)
 }
 
 /* Is a broker serving this rootfs? Connects to its abstract name,
- * "\0tawcroot-ipc-<uid>-<dev>-<ino>" (ipc_client.c sock_name). */
+ * "\0" IPC_SOCK_PREFIX "<uid>-<dev>-<ino>" (ipc_client.c sock_name). */
 static bool broker_up(void)
 {
 	struct stat st;
 	if (stat(FAKE_ROOTFS, &st) != 0) return false;
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	int n = snprintf(sa.sun_path + 1, sizeof sa.sun_path - 1,
-			 "tawcroot-ipc-%ld-%ld-%ld", (long)getuid(),
+			 IPC_SOCK_PREFIX "%ld-%ld-%ld", (long)getuid(),
 			 (long)st.st_dev, (long)st.st_ino);
 	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	if (fd < 0) return false;

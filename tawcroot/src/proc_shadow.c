@@ -764,7 +764,7 @@ static long open_ipc_limit_shadow(int kind)
 	case TAWCROOT_PROC_SHADOW_SHMMNI:
 		e = tawc_str_append_dec(buf, sizeof buf, &pos,
 					kind == TAWCROOT_PROC_SHADOW_MSGMNI
-					? IPC_MNI : IPC_SHMMNI);
+					? IPC_MSGMNI : IPC_SHMMNI);
 		break;
 	case TAWCROOT_PROC_SHADOW_SEM:
 		/* SEMMSL SEMMNS SEMOPM SEMMNI, tab-separated. */
@@ -776,7 +776,8 @@ static long open_ipc_limit_shadow(int kind)
 		if (!e) e = tawc_str_append_dec(buf, sizeof buf, &pos,
 						IPC_SEMOPM);
 		if (!e) e = tawc_str_append(buf, sizeof buf, &pos, "\t");
-		if (!e) e = tawc_str_append_dec(buf, sizeof buf, &pos, IPC_MNI);
+		if (!e) e = tawc_str_append_dec(buf, sizeof buf, &pos,
+						IPC_SEMMNI);
 		break;
 	case TAWCROOT_PROC_SHADOW_SHMMAX:
 	case TAWCROOT_PROC_SHADOW_SHMALL:
