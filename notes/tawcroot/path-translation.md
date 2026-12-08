@@ -393,7 +393,7 @@ validate its `PT_INTERP`. The exec_state carries the probed ELF as an
 inherited fd (no re-open by path), the final argv, the exec path
 (`AT_EXECFN`, comm, `/proc/self/exe`), the guest's signal mask, the
 virtual identity, and the whole view (rootfs, every bind with its RO
-bit, root RO bit, shm table, link store). `--exec-child` re-opens only
+bit, root RO bit, link store) and the IPC broker connection. `--exec-child` re-opens only
 ld.so, by path. The top-level `-- CMD` goes through the same pipeline,
 so it fails like a shell's exec (127/126). `fexecve` of an fd with no
 path in the view (memfd, unlinked file) execs the fd itself as
@@ -534,8 +534,8 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
   `tawcroot_rootfs_fd`. The old fd is closed and its slot freed when
   the process has one thread (`/proc/self/status`); otherwise it stays
   reserved, since another thread may be translating on it — one slot
-  per such chroot from the 64-slot table (shared with binds, link
-  store, socket parents, shm). A target that is the current root
+  per such chroot from the 96-slot table (shared with binds, link
+  store, socket parents, the IPC broker's fds). A target that is the current root
   (`chroot("/")`) changes nothing and takes no slot.
 - `tawcroot_rootfs_host_path` becomes the new root's kernel-canonical
   path.

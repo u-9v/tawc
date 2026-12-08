@@ -7,25 +7,21 @@ maintainer needs to know is *not* kernel-exact, and why.
 
 Real gaps, not deliberate choices. The bigger ones have issue files:
 
-- **`/dev/shm` names only reach descendants**
-  ([issue](../../issues/tawcroot-dev-shm-not-shared.md)); smaller
-  `/dev/shm` fidelity gaps are listed in
-  [bootstrap-and-modules.md](bootstrap-and-modules.md) §"`/dev/shm`
+- **`/dev/shm` fidelity gaps** (the directory can't be listed, `chmod`
+  of a name, read-only opens of shared segments on Android) are listed
+  in [bootstrap-and-modules.md](bootstrap-and-modules.md) §"`/dev/shm`
   emulation".
 - **cwd-relative `/proc` spellings miss the shadows.** The classifier
   matches absolute guest paths (after a lexical fold) and dirfd-relative
   ones it can compose, so `cd /proc; cat version` still reaches the
   denied inode (`proc_shadow.c`, `syscalls_fs.c`).
-- **Reserved-fd table slots are finite.** The 160-entry table
+- **Reserved-fd table slots are finite.** The 96-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
-  parents, `/dev/shm` memfds, the IPC broker connection and its wake
-  fds. A `chroot(2)` gives its old root's
+  parents, the IPC broker connection and its wake fds. A `chroot(2)` gives its old root's
   slot back only when the process has one thread (another may be
   mid-translation on it), so a multithreaded process that chroots into
   many distinct dirs eventually gets `-ENOSPC`; `chroot("/")` costs
-  nothing. A `shm_open` that would need a slot also gets `-ENOSPC`; a
-  shm memfd inherited across an exec that misses one is left
-  unprotected against guest `close`.
+  nothing.
 - **Guest-lowered rlimits vs. tawcroot's own needs** (none of
   `setrlimit`/`prlimit64` is trapped):
   - `RLIMIT_AS`: an exec needs no room before the re-exec, like native

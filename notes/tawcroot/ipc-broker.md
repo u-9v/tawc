@@ -2,16 +2,20 @@
 
 Android kernels are built without `CONFIG_SYSVIPC`, and tawcroot's
 handler only ever sees one process. So SysV message queues, semaphores
-and shared memory come from a per-rootfs broker: a tawcroot process
+and shared memory, and the POSIX `/dev/shm` namespace, come from a
+per-rootfs broker: a tawcroot process
 (`tawcroot --ipc-broker <fd>`) that holds every object of the rootfs
 and answers requests from the guest processes' handlers. Nothing in it
 is specific to a client program: fakeroot (msg queues plus a semaphore),
-PostgreSQL (a SysV shm segment) and `ipcs` work because the syscalls do.
+`ipcs`, and Python's `multiprocessing` (`SharedMemory` from a child,
+`Lock`/`Semaphore` through glibc's `sem_open`) work because the
+syscalls do.
 
 Code: `include/ipc.h` (protocol, limits), `src/ipc_broker.c` (the
 broker), `src/ipc_client.c` (connection, spawn, waits, fork/exec
-hooks), `src/syscalls_ipc.c` (the syscall handlers, the fork hook).
-Tests: integration `test_sysv_*`, plus the hosted lockstep and
+hooks), `src/syscalls_ipc.c` (the syscall handlers, the fork hook),
+`src/shm.c` (the `/dev/shm` client). Tests: integration `test_sysv_*`
+and `test_shm_names`, hosted `test_shm`, plus the lockstep and
 `/proc/sysvipc` checks.
 
 ## Rendezvous and lifetime
@@ -129,6 +133,24 @@ supplementary groups are not consulted. `IPC_64` in a cmd is ignored.
   `IPC_RMID` makes the key private and sets `SHM_DEST`; the segment
   lives until the last detach. `SHM_LOCK/UNLOCK` only flip the flag.
 
+## POSIX `/dev/shm` names
+
+The broker keeps name → segment (a memfd, or the file a read-only
+reopen migrated it to; bootstrap-and-modules.md §"`/dev/shm`
+emulation") with the creator's mode and the processes that received it
+(`PSHM_OPEN`, by `SCM_RIGHTS`); `PSHM_PEEK` hands it out for stat
+without counting. `PSHM_UNLINK`, `PSHM_LINK` (a dup'd fd under a second
+name) and `PSHM_RENAME` act on names. Names count as objects: the
+broker stays up while one exists, as `/dev/shm` keeps names until
+unlink.
+
+Migration is two requests: begin (the segment is still the one the
+client fstat'ed, and the caller is the only process that received it,
+under every name sharing it) marks those names as held, so others'
+opens get `IPC_BUSY` and retry for the few syscalls it takes; end swaps
+the client's file in for every such name, or keeps the memfd when none
+comes. A client that dies in between leaves the old segment in place.
+
 `/proc/sysvipc/{msg,sem,shm}` are proc shadows filled from the broker
 (`IPC_OP_PROC_LIST`) in the kernel's layout, and `kernel.msgmax`,
 `msgmnb`, `msgmni`, `sem`, `shmmax`, `shmall`, `shmmni` from the
@@ -154,6 +176,6 @@ Also listed in status.md:
   `IPC_RMID`'d segment destroys it under the child.
 - `/proc/sysvipc` can be opened but not listed (no directory shadow);
   its tables are cut at the reply size (~500 rows).
-- POSIX `/dev/shm` names are still per process
-  (`issues/tawcroot-dev-shm-not-shared.md`); moving them to the broker
-  is the open part of `plans/tawcroot-ipc-broker.md`.
+- A read-only open of a `/dev/shm` name another process also opened
+  gets an `O_RDWR` description on Android (a shared segment isn't
+  migrated); its openers are tracked per name, not per fd.

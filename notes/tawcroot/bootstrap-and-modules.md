@@ -33,39 +33,31 @@ What tawcroot does with that argv is architecture.md §"Process layout".
 
 ## `/dev/shm` emulation
 
-`/dev/shm` is emulated in-handler via `memfd_create` — no host
-directory bound, no flash-write cost. Path-bearing syscalls under
-`/dev/shm/<name>` are intercepted by the SIGSYS handler and routed
-to a small (name → memfd) table in `src/shm.c`:
+`/dev/shm` is emulated in the handler over memfds — no host directory
+bound, no flash-write cost. Path-bearing syscalls under
+`/dev/shm/<name>` are intercepted and answered from the IPC broker's
+name table (ipc-broker.md §"POSIX `/dev/shm` names"), so every process
+of the rootfs sees the same names (`src/shm.c`):
 
-- `openat(O_CREAT)` creates a `memfd_create(name, MFD_ALLOW_SEALING)`,
-  stores an internal **non-CLOEXEC** dup at the high reserved-fd
-  range, and hands a fresh dup to the guest. `O_EXCL` and `O_TRUNC`
-  honored.
-- `openat` on an existing name re-opens the internal fd via
-  `/proc/self/fd/<n>` (own description + access mode); see below for
-  Android, where that is denied for memfds.
-- `unlinkat` drops the name; the segment lives on as long as any
-  fd is open (POSIX shm semantics, kernel refcount).
-- `fstatat`/`statx`/`faccessat` synthesize sensible answers for both
-  `/dev/shm` (synthetic dir) and `/dev/shm/<name>` (regular file
-  with `fstat`-derived size, owner uid 0).
+- `openat` asks the broker, which creates a
+  `memfd_create(name, MFD_ALLOW_SEALING)` on `O_CREAT` (`O_EXCL`
+  honoured, the mode kept for stat) and sends its fd over
+  `SCM_RIGHTS`. The guest gets a reopen of it via `/proc/self/fd/<n>`
+  (its own description and access mode) where the kernel allows it,
+  else the broker's description (shared offset, `O_RDWR`); see below
+  for Android. `O_TRUNC` truncates the guest's fd.
+- `unlinkat` removes the name; `linkat` and `renameat{,2}` (including
+  `RENAME_NOREPLACE`) between two names act on the table — glibc's
+  `sem_open` creates a temp name and links it into place — and
+  between a name and anything else are `EXDEV`. A segment lives as
+  long as any fd holds it (kernel refcount).
+- `fstatat`/`statx`/`faccessat` synthesize `/dev/shm` (a 01777 dir)
+  and `/dev/shm/<name>` (a regular file with the segment's size and
+  the creator's mode, owner uid 0); `statfs` of either answers for the
+  memfd mount (Python's `multiprocessing` heap checks free space).
 
-Cross-process visibility for fork+execve patterns (Mozilla parent →
-content IPC) is preserved via two mechanisms:
-
-1. The internal memfds are non-CLOEXEC, so they survive the
-   handler-driven `execveat` re-exec verbatim — same fd numbers,
-   same kernel objects.
-2. `exec_state` ferries the (name, fd_int) pairs through the memfd
-   handed across re-exec; `--exec-child`'s loader calls
-   `tawcroot_shm_register` to rebuild the (name → fd) map without
-   re-creating any kernel-side memfd.
-
-Mozilla's IPC SHM is not contended in practice (a tiny spinlock
-guards the table; held only across the create/unlink syscalls).
-`mmap`/`ftruncate`/`mremap`/etc. operate on the returned fd as
-real kernel operations — no further handler involvement.
+`mmap`/`ftruncate`/`mremap`/etc. operate on the returned fd as real
+kernel operations — no further handler involvement.
 
 **Narrower-mode reopens on Android.** SELinux denies `open` on the
 app's own memfds, and an fd's access mode is fixed at `open()`, so a
@@ -73,21 +65,30 @@ memfd can only ever yield one (RDWR) description. Chromium (create
 `O_RDWR|O_EXCL`, reopen `O_RDONLY`, unlink) and Firefox (read-only
 `/proc/self/fd/<memfd>` reopen, see [../firefox.md](../firefox.md))
 `CHECK` that the second fd really is read-only. On such a denied
-`O_RDONLY`/`O_WRONLY` reopen, if the memfd is still private — for
-`/dev/shm`: created by this pid and its creation fd still names it; in
-all cases no other fd in `/proc/self/fd` and no mapping in
-`/proc/self/maps` — the contents move to an unnamed `O_TMPFILE` in the
-link store's `tmp/` (rootfs dir only when no store is configured:
-`O_TMPFILE` needs owner write on the dir, and Arch ships `/` as 0555,
-which broke every Firefox tab there), `dup3`ed over the guest fd (and the table's internal fd),
-keeping fd numbers, CLOEXEC, status flags and offset. `/proc/self/fd`
-reopens of that file are allowed, so this and every later open gets a
-real description. Otherwise it falls back to `F_DUPFD` (writable fd).
-Segments are empty at trigger time in both browsers, so only the
-rarely-written read-only-shared regions become file-backed; ordinary
-IPC memory stays on memfds. Unnamed means nothing to unlink or sweep
-after a crash. A child forked between create and reopen keeps the old
-memfd (accepted; neither browser does that).
+`O_RDONLY`/`O_WRONLY` open, the segment moves to an unnamed
+`O_TMPFILE` in the link store's `tmp/` (rootfs dir only when no store
+is configured: `O_TMPFILE` needs owner write on the dir, and Arch ships
+`/` as 0555, which broke every Firefox tab there), which
+`/proc/self/fd` can reopen, when it is still private:
+
+- for a `/dev/shm` name: the broker says no other process ever
+  received the segment from it (it tracks openers per name), this
+  process still holds it besides the fd just received (a creator's
+  fd: otherwise it may live on only where we can't see), and nothing
+  here maps it. The broker holds the name meanwhile (others' opens
+  wait, a few syscalls) and takes the file as its segment at the end,
+  for every name linked to it. Every fd of ours naming it is `dup3`ed
+  over in place, keeping numbers, CLOEXEC, status flags and offset.
+- for a guest memfd reopened via `/proc/self/fd/<n>`: no other fd in
+  `/proc/self/fd` and no mapping in `/proc/self/maps`.
+
+Otherwise the open gets the writable description. Segments are empty
+at trigger time in both browsers, so only the rarely-written
+read-only-shared regions become file-backed; ordinary IPC memory stays
+on memfds. Unnamed means nothing to unlink or sweep after a crash.
+Fds held where neither we nor the broker can see (a fork child, an
+`SCM_RIGHTS` peer) keep the old memfd if a migration happens anyway;
+neither browser shares a segment before reopening it read-only.
 
 Migrated files are tagged by mode `01600 | seals` with nlink 0, and
 the `fcntl` handler emulates `F_ADD_SEALS`/`F_GET_SEALS` for them from
@@ -95,21 +96,14 @@ those bits (recognisable from the fd alone, so it works in a sandboxed
 child that got the fd over SCM_RIGHTS). Seals are advisory: nothing
 enforces them.
 
-Names are per process tree, not system-wide: only descendants forked
-or exec'd after the `shm_open` see them
-([issue](../../issues/tawcroot-dev-shm-not-shared.md)).
+Known fidelity gaps vs. real `/dev/shm`:
 
-Known low-value fidelity gaps vs. real `/dev/shm`:
-
-- `mode` is ignored (`(void)mode` in shm_open) and stat always
-  synthesizes 0600 regardless of the creator's mode or later
-  `fchmod`. Fine under fake-root.
-- Handler inconsistency around the `/dev/shm` directory itself:
-  `stat`/`statx`/`access` fake it as existing, but `openat`/`chdir`
-  of it return ENOENT, and `truncate`/`utimensat`/`renameat*`/
-  `statfs` of `/dev/shm/<name>` aren't intercepted at all. A
-  configure-style probe sees a directory that stats but can't be
-  opened.
+- A read-only open of a name another process also opened gets an
+  `O_RDWR` description on Android (no migration of a shared segment).
+- The directory itself stats but can't be opened or listed (`ls
+  /dev/shm`), and `chdir`/`chmod`/`chown`/`truncate`/`utimensat` of a
+  name aren't intercepted (`chmod` gives `ENOENT`; `fchmod` on the fd
+  works on the segment but stat keeps the creator's mode).
 
 ## Module layout
 
