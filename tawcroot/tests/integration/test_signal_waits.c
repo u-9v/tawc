@@ -7,6 +7,7 @@
 #include <cleat/test.h>
 
 #include <stdio.h>
+#include <sys/stat.h>
 
 #include "rootfs_helpers.h"
 
@@ -25,21 +26,27 @@ static bool build_rootfs(void)
 		TAWCROOT_STATIC_SIGNAL_WAITS_BIN, NULL,
 	};
 	rh_rmrf(FAKE_ROOTFS);
-	g_built = rh_build_rootfs(FAKE_ROOTFS, bins);
+	g_built = rh_build_rootfs(FAKE_ROOTFS, bins) &&
+		  rh_mkdir_p(FAKE_ROOTFS "/dev", 0755) &&
+		  mkfifo(FAKE_ROOTFS "/fifo", 0755) == 0 &&
+		  chmod(FAKE_ROOTFS "/fifo", 0755) == 0;
 	return g_built;
 }
 
-/* argv[2]: the file the F_SETLKW cases lock, in the rootfs root. */
+/* argv[2]: the file the F_SETLKW cases lock, in the rootfs root;
+ * argv[3]: the rootfs root as the fixture sees it (its FIFO and socket
+ * names). /dev is bound for the termios2 case's pty. */
 static int run_native(const char *c)
 {
-	const char *args[] = { c, FAKE_ROOTFS "/lock", NULL };
+	const char *args[] = { c, FAKE_ROOTFS "/lock", FAKE_ROOTFS, NULL };
 	return rh_run(TAWCROOT_STATIC_SIGNAL_WAITS_BIN, args);
 }
 
 static int run_tawcroot(const char *c)
 {
-	const char *args[] = { "-r", FAKE_ROOTFS, "--",
-			       "/bin/static_signal_waits", c, "/lock", NULL };
+	const char *args[] = { "-r", FAKE_ROOTFS, "-b", "/dev:dev", "--",
+			       "/bin/static_signal_waits", c, "/lock", "",
+			       NULL };
 	return rh_run(TAWCROOT_PROD_BIN, args);
 }
 
@@ -78,6 +85,27 @@ CASE(accept4_stopcont)
 CASE(accept_eintr)
 CASE(accept_restart)
 CASE(accept_stopcont)
+CASE(fifo_eintr)
+CASE(fifo_restart)
+CASE(fifo_nonblock)
+CASE(term_fifo)
+CASE(exec_fifo)
+CASE(connect_eintr)
+CASE(connect_restart)
+CASE(connect_abstract_eintr)
+CASE(term_connect)
+CASE(sendto_eintr)
+CASE(sendto_restart)
+CASE(sendmsg_eintr)
+CASE(sendmsg_restart)
+CASE(legacy_select)
+CASE(legacy_poll)
+CASE(legacy_pause)
+CASE(legacy_epoll_wait)
+CASE(termios2)
+CASE(clone_stack)
+CASE(fork_handler_fifo)
+CASE(setlkw_high_fd)
 
 /* glibc-level: host only, `-r /` with the host binary. */
 #define LIBC_CASE(c)                                                    \
