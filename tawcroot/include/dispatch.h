@@ -28,7 +28,8 @@ typedef long (*tawcroot_handler_fn)(const tawcroot_syscall_args *args,
 void tawcroot_dispatch_install(int nr, tawcroot_handler_fn fn);
 
 /* Narrow when an installed `nr` traps: only when the low 32 bits of
- * args[arg] are >= k (TAWC_TRAP_ARG_GE) or == k (TAWC_TRAP_ARG_EQ).
+ * args[arg] are >= k (TAWC_TRAP_ARG_GE), == k (TAWC_TRAP_ARG_EQ) or
+ * have no bit of k set (TAWC_TRAP_ARG_BITS_CLEAR).
  * Several predicates on one nr trap when any holds. The filter
  * evaluates them; the handler still gets every shape the stacked
  * Android filter traps, so it must handle all arguments. */

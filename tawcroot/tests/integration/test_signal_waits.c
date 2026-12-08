@@ -29,16 +29,17 @@ static bool build_rootfs(void)
 	return g_built;
 }
 
+/* argv[2]: the file the F_SETLKW cases lock, in the rootfs root. */
 static int run_native(const char *c)
 {
-	const char *args[] = { c, NULL };
+	const char *args[] = { c, FAKE_ROOTFS "/lock", NULL };
 	return rh_run(TAWCROOT_STATIC_SIGNAL_WAITS_BIN, args);
 }
 
 static int run_tawcroot(const char *c)
 {
 	const char *args[] = { "-r", FAKE_ROOTFS, "--",
-			       "/bin/static_signal_waits", c, NULL };
+			       "/bin/static_signal_waits", c, "/lock", NULL };
 	return rh_run(TAWCROOT_PROD_BIN, args);
 }
 

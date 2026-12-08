@@ -52,6 +52,9 @@ static uint32_t run(const struct sock_filter *prog, size_t len,
 		case BPF_JMP | BPF_JGE | BPF_K:
 			pc += A >= in.k ? in.jt : in.jf;
 			break;
+		case BPF_JMP | BPF_JSET | BPF_K:
+			pc += (A & in.k) ? in.jt : in.jf;
+			break;
 		case BPF_RET | BPF_K:
 			if (steps) *steps = st;
 			if (loads_other) *loads_other = other;
@@ -80,6 +83,8 @@ static uint32_t reference(const struct tawcroot_trap *t, size_t n,
 			uint32_t v = (uint32_t)w;
 			if (p->op == TAWC_TRAP_ARG_NONNULL_OUTSIDE)
 				hit |= w != 0 && (w < p->lo || w >= p->hi);
+			else if (p->op == TAWC_TRAP_ARG_BITS_CLEAR)
+				hit |= (v & p->k) == 0;
 			else if (p->op == TAWC_TRAP_ARG_GE ? v >= p->k
 							   : v == p->k)
 				hit = 1;
@@ -244,8 +249,10 @@ test(filter_predicates)
 		{ .nr = 55, .n_preds = 2,
 		  .preds = { { TAWC_TRAP_ARG_EQ, 2, 17 },
 			     { TAWC_TRAP_ARG_EQ, 1, 4 } } },
+		{ .nr = 56, .n_preds = 1,
+		  .preds = { { TAWC_TRAP_ARG_BITS_CLEAR, 0, 0x100 } } },
 	};
-	long len = build(t, 2, AUDIT_ARCH_X86_64);
+	long len = build(t, 3, AUDIT_ARCH_X86_64);
 	struct seccomp_data d = { .nr = 3, .arch = AUDIT_ARCH_X86_64,
 				  .instruction_pointer = STUB + 2 };
 	const struct { int nr; int arg; uint64_t v; uint32_t want; } T[] = {
@@ -258,6 +265,10 @@ test(filter_predicates)
 		{ 55, 1, 4, TRAP },
 		{ 55, 2, 4, SECCOMP_RET_ALLOW },
 		{ 55, 0, 17, SECCOMP_RET_ALLOW },
+		{ 56, 0, 0x11, TRAP },
+		{ 56, 0, 0x111, SECCOMP_RET_ALLOW },
+		{ 56, 0, 0x100000011ULL, TRAP },
+		{ 56, 1, 0x100, TRAP },
 	};
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
 		d.nr = T[i].nr;

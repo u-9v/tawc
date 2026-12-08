@@ -130,9 +130,15 @@ static void emit_match(struct bld *b, const struct tawcroot_trap *t)
 			emit_outside(b, p);
 			continue;
 		}
-		uint16_t op = p->op == TAWC_TRAP_ARG_GE ? BPF_JGE : BPF_JEQ;
 		LD(b, ARG_LO(p->arg));
-		emit(b, BPF_JMP | op | BPF_K, p->k, 0, 1);
+		if (p->op == TAWC_TRAP_ARG_BITS_CLEAR) {
+			/* Any bit set: next predicate; else trap. */
+			emit(b, BPF_JMP | BPF_JSET | BPF_K, p->k, 1, 0);
+		} else {
+			uint16_t op = p->op == TAWC_TRAP_ARG_GE ? BPF_JGE
+								: BPF_JEQ;
+			emit(b, BPF_JMP | op | BPF_K, p->k, 0, 1);
+		}
 		JA(b, TO_TAIL);
 	}
 	RET(b, SECCOMP_RET_ALLOW);

@@ -10,14 +10,16 @@
 #include <linux/filter.h>
 
 /* A trap that only applies to some argument values: it holds when the
- * low 32 bits of args[arg] are >= k (GE) or == k (EQ), or when the
- * full 64-bit args[arg] is non-NULL and outside [lo, hi)
+ * low 32 bits of args[arg] are >= k (GE), == k (EQ) or have every bit
+ * of k clear (BITS_CLEAR), or when the full 64-bit args[arg] is
+ * non-NULL and outside [lo, hi)
  * (NONNULL_OUTSIDE: a guest pointer that isn't one of ours). lo and hi
  * must share their high 32 bits and lo must be non-zero. */
 enum {
 	TAWC_TRAP_ARG_GE = 1,
 	TAWC_TRAP_ARG_EQ,
 	TAWC_TRAP_ARG_NONNULL_OUTSIDE,
+	TAWC_TRAP_ARG_BITS_CLEAR,
 };
 typedef struct {
 	uint8_t  op;

@@ -298,15 +298,20 @@ static int mask_overflow(void)
 
 /* ---- F_SETLKW ---- */
 
+/* A regular file to lock (argv[2]): Android's shell domain may not
+ * lock memfds. */
+static const char *g_lock_path;
+
 static long make_memfd(void)
 {
-	return sys(__NR_memfd_create, "signal-waits", 0);
+	if (!g_lock_path) return -2;
+	return fx_open(g_lock_path, O_RDWR | O_CREAT, 0600);
 }
 
 static int setlkw(unsigned long flags)
 {
 	long fd = make_memfd();
-	if (fd < 0) { say_rv("memfd_create", fd); return 3; }
+	if (fd < 0) { say_rv("open lock file", fd); return 3; }
 	int p[2];
 	if (sys(__NR_pipe2, p, 0) < 0) return 4;
 	long child = fx_fork();
@@ -374,7 +379,7 @@ static int term_kill(int kind)
 	long alen;
 	if (kind == B_SETLKW) {
 		fd = make_memfd();
-		if (fd < 0) { say_rv("memfd_create", fd); return 3; }
+		if (fd < 0) { say_rv("open lock file", fd); return 3; }
 		struct flock_ lk = { 1, 0, 0, 0, 0 };
 		if (sys(__NR_fcntl, fd, 6, &lk) < 0) return 4;
 	}
@@ -536,6 +541,7 @@ int fixture(int argc, char **argv, char **envp)
 {
 	(void)envp;
 	if (argc < 2) return 2;
+	if (argc >= 3) g_lock_path = argv[2];
 	long me = sys(__NR_getpid);
 	long wd = fx_fork();
 	if (wd == 0) {
