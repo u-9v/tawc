@@ -1,4 +1,4 @@
-/* SysV message queues (include/ipc.h; plans/tawcroot-ipc-broker.md).
+/* SysV message queues (include/ipc.h; notes/tawcroot/ipc-broker.md).
  * argv[1] names a case; each runs the same way natively and under
  * tawcroot (Android kernels have no SysV IPC: there only the latter).
  * Cases follow LTP's msgget/msgsnd/msgrcv/msgctl tests and the

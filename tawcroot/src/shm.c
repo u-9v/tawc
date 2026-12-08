@@ -99,8 +99,9 @@ static long broker(uint32_t op, int64_t a0, int64_t a1, const char *data,
 	}
 }
 
-/* Serializes this process's opens (and their migrations): a thread
- * must not get the old segment while another swaps it. */
+/* Serializes this process's migrations (from begin to end). Opens of
+ * other threads need no lock: an fd they got before the hold is ours
+ * and gets swapped too; one they ask for during it waits on the broker. */
 static int g_mu;
 
 static void mu_lock(void)
@@ -134,42 +135,93 @@ static long proc_reopen(int fd, int flags)
 }
 
 static long migrate_prepare(int src, char *buf);
-static void migrate_commit(int tf, const int *fds, size_t n);
+static long migrate_commit(int tf, const int *fds, size_t n,
+			   const struct stat *seg);
 static long fds_with_inode(unsigned long dev, unsigned long ino, int *out,
 			   size_t cap, char *buf);
 
+/* Did the segment change since `a` (a write, a truncate)? shmem
+ * updates mtime/ctime on writes through fds; a mapping created since
+ * the copy is not seen, as before. */
+static int changed(const struct stat *a, const struct stat *b)
+{
+	return a->st_size != b->st_size ||
+	       a->st_mtim.tv_sec != b->st_mtim.tv_sec ||
+	       a->st_mtim.tv_nsec != b->st_mtim.tv_nsec ||
+	       a->st_ctim.tv_sec != b->st_ctim.tv_sec ||
+	       a->st_ctim.tv_nsec != b->st_ctim.tv_nsec;
+}
+
 /* A narrower-mode open of a memfd segment: copy it to a file (which
  * /proc/self/fd can reopen), then, if the broker agrees no other
- * process ever received it, swap the file in for every fd of ours
- * naming it and for the broker's. `fd` is ours from the broker. The
- * caller holds g_mu. 0 or -errno (nothing changed). A CLONE_VM child
- * (one connection per call) doesn't migrate. */
+ * process ever received it and the segment didn't change during the
+ * copy, swap the file in for every fd of ours naming it (collected
+ * under the hold) and for the broker's. `fd` is ours from the broker.
+ * 0 or -errno (nothing changed). A CLONE_VM child (one connection per
+ * call) doesn't migrate. */
+__attribute__((noinline))
 static long migrate_ro(const char *name, int fd)
 {
 	if (tawcroot_ipc_foreign()) return TAWC_EBUSY;
-	struct stat st;
-	long r = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
+	struct stat st0, st1;
+	long r = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st0, 0, 0, 0, 0);
 	if (r < 0) return r;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	int fds[64];
-	long n = fds_with_inode(st.st_dev, st.st_ino, fds, 64,
-				scratch->buf[0]);
-	if (n < 0) return n;
 	long tf = migrate_prepare(fd, scratch->buf[0]);
 	if (tf < 0) return tf;
 	size_t nl = name_len(name);
-	const int64_t begin[6] = { 1, (int64_t)st.st_dev, (int64_t)st.st_ino,
-				   (int64_t)nl, 0, 0 };
+	const int64_t begin[6] = { 1, (int64_t)st0.st_dev,
+				   (int64_t)st0.st_ino, (int64_t)nl, 0, 0 };
 	struct ipc_rep rep;
+	/* One migration of ours at a time: a second thread's would see
+	 * the first's hold as someone else's. */
+	mu_lock();
 	long tok = tawcroot_ipc_call(IPC_OP_PSHM_MIGRATE, begin, name, nl, 0,
 				     0, &rep, 0);
 	if (tok <= 0) {
+		mu_unlock();
 		tawc_close((int)tf);
 		return tok < 0 ? tok : TAWC_EBUSY;
 	}
-	migrate_commit((int)tf, fds, (size_t)n);
+	int fds[64];
+	r = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st1, 0, 0, 0, 0);
+	if (r == 0 && changed(&st0, &st1)) r = TAWC_EBUSY;
+	long n = r < 0 ? r : fds_with_inode(st0.st_dev, st0.st_ino, fds, 64,
+					    scratch->buf[0]);
+	r = n < 0 ? n : migrate_commit((int)tf, fds, (size_t)n, &st0);
 	const int64_t end[6] = { 0, tok, 0, 0, 0, 0 };
-	(void)tawcroot_ipc_call_fd(IPC_OP_PSHM_MIGRATE, end, 0, 0, fd, &rep);
+	(void)tawcroot_ipc_call_fd(IPC_OP_PSHM_MIGRATE, end, 0, 0,
+				   r == 0 ? fd : -1, &rep);
+	mu_unlock();
+	if (n < 0) tawc_close((int)tf);
+	return r;
+}
+
+/* The process's umask, from /proc/self/status ("Umask:\t0022"; a probe
+ * by umask(2) would briefly clear it for every thread). 0 if unknown. */
+__attribute__((noinline))
+static int current_umask(void)
+{
+	long fd = tawc_openat(AT_FDCWD, "/proc/self/status",
+			      O_RDONLY | O_CLOEXEC, 0);
+	if (fd < 0) return 0;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *buf = scratch->buf[0];
+	long n = tawc_read((int)fd, buf, TAWCROOT_PATH_SCRATCH_SIZE - 1);
+	tawc_close((int)fd);
+	if (n <= 0) return 0;
+	buf[n] = 0;
+	static const char key[] = "\nUmask:";
+	for (long i = 0; i + (long)sizeof key < n; i++) {
+		if (memcmp(buf + i, key, sizeof key - 1) != 0) continue;
+		int m = 0;
+		for (long j = i + (long)sizeof key - 1; j < n; j++) {
+			if (buf[j] == ' ' || buf[j] == '\t') continue;
+			if (buf[j] < '0' || buf[j] > '7') break;
+			m = m * 8 + (buf[j] - '0');
+		}
+		return m & 0777;
+	}
 	return 0;
 }
 
@@ -180,22 +232,18 @@ long tawcroot_shm_open(const char *name, int flags, int mode)
 	if (nl > TAWCROOT_SHM_NAME_MAX) return TAWC_ENAMETOOLONG;
 
 	/* The creation mode is masked like any file's. */
-	long um = TAWC_RAW(TAWC_SYS_umask, 0, 0, 0, 0, 0, 0);
-	if (um >= 0) (void)TAWC_RAW(TAWC_SYS_umask, um, 0, 0, 0, 0, 0);
-	mode &= ~(int)(um >= 0 ? um : 0);
+	if (flags & O_CREAT) mode &= ~current_umask();
 
 	int fd = -1;
-	mu_lock();
 	long r = broker(IPC_OP_PSHM_OPEN, flags, mode, name, nl, &fd, 0);
-	if (r < 0 || fd < 0) {
-		mu_unlock();
-		return r < 0 ? r : TAWC_EIO;
-	}
+	if (r < 0 || fd < 0) return r < 0 ? r : TAWC_EIO;
 	long g = proc_reopen(fd, flags);
-	if (g < 0 && (flags & O_ACCMODE) != O_RDWR &&
-	    migrate_ro(name, fd) == 0)
+	if (g < 0 && (flags & O_ACCMODE) != O_RDWR) {
+		/* Another thread of ours may have migrated it meanwhile,
+		 * swapping our fd too: retry the reopen either way. */
+		(void)migrate_ro(name, fd);
 		g = proc_reopen(fd, flags);
-	mu_unlock();
+	}
 	if (g >= 0) {
 		tawc_close(fd);
 	} else {
@@ -434,28 +482,52 @@ static long migrate_prepare(int src, char *buf)
 	return tf;
 }
 
-/* Put file `tf` in place of each of `fds` (all naming one memfd), so
- * holders keep their numbers: each gets its own description of the
- * file with its old access mode, status flags, offset and CLOEXEC.
- * Closes `tf`. */
-static void migrate_commit(int tf, const int *fds, size_t n)
+/* Put file `tf` in place of each of `fds` that still names segment
+ * `seg`, so holders keep their numbers: each gets its own description
+ * of the file with its old access mode, status flags, offset and
+ * CLOEXEC. All replacements are made first: a failure changes nothing.
+ * Closes `tf`. 0 or -errno. */
+__attribute__((noinline))
+static long migrate_commit(int tf, const int *fds, size_t n,
+			   const struct stat *seg)
 {
-	for (size_t i = 0; i < n; i++) {
+	int d[64], cl[64];
+	size_t m = 0;
+	long r = 0;
+	if (n > 64) r = TAWC_E2BIG;
+	for (size_t i = 0; i < n && r == 0; i++) {
+		struct stat st;
+		d[i] = -1;
+		if (raw_fstat(fds[i], &st) != 0 || st.st_dev != seg->st_dev ||
+		    st.st_ino != seg->st_ino)
+			continue;      /* not the segment (any more) */
 		long fl = tawc_fcntl(fds[i], F_GETFL, 0);
 		long fdfl = tawc_fcntl(fds[i], F_GETFD, 0);
 		long off = tawc_lseek(fds[i], 0, 1 /* SEEK_CUR */);
-		long d = fl < 0 ? -1 : proc_reopen(tf, (int)fl);
-		if (d < 0) d = tawc_fcntl(tf, F_DUPFD_CLOEXEC, 0);
-		if (d < 0) continue;
-		if (fl >= 0) (void)tawc_fcntl((int)d, F_SETFL, fl);
-		if (off > 0) (void)tawc_lseek((int)d, off, 0 /* SEEK_SET */);
-		(void)TAWC_RAW(TAWC_SYS_dup3, d, fds[i],
-			       (fdfl >= 0 && (fdfl & FD_CLOEXEC)) ? O_CLOEXEC
-								  : 0,
-			       0, 0, 0);
-		tawc_close((int)d);
+		long x = fl < 0 ? fl : proc_reopen(tf, (int)fl);
+		if (x < 0) x = tawc_fcntl(tf, F_DUPFD_CLOEXEC, 0);
+		if (x < 0) {
+			r = x;
+			break;
+		}
+		if (fl >= 0) (void)tawc_fcntl((int)x, F_SETFL, fl);
+		if (off > 0) (void)tawc_lseek((int)x, off, 0 /* SEEK_SET */);
+		d[i] = (int)x;
+		cl[i] = fdfl >= 0 && (fdfl & FD_CLOEXEC);
+		m = i + 1;
+	}
+	if (r == 0) m = n;
+	for (size_t i = 0; i < m; i++) {
+		if (d[i] < 0) continue;
+		struct stat st;
+		if (r == 0 && raw_fstat(fds[i], &st) == 0 &&
+		    st.st_dev == seg->st_dev && st.st_ino == seg->st_ino)
+			(void)TAWC_RAW(TAWC_SYS_dup3, d[i], fds[i],
+				       cl[i] ? O_CLOEXEC : 0, 0, 0, 0);
+		tawc_close(d[i]);
 	}
 	tawc_close(tf);
+	return r;
 }
 
 long tawcroot_shm_migrate_guest_memfd(int fd)
@@ -471,8 +543,11 @@ long tawcroot_shm_migrate_guest_memfd(int fd)
 	r = tawc_readlinkat(AT_FDCWD, path, link, sizeof link);
 	if (r < 0) return r;
 	if (r < 7 || memcmp(link, "/memfd:", 7) != 0) return TAWC_EINVAL;
+	/* "/memfd:tawcroot-shm" then " (deleted)" or the end. */
 	if (r >= (long)sizeof broker_seg - 1 &&
-	    memcmp(link, broker_seg, sizeof broker_seg - 1) == 0)
+	    memcmp(link, broker_seg, sizeof broker_seg - 1) == 0 &&
+	    (r == (long)sizeof broker_seg - 1 ||
+	     link[sizeof broker_seg - 1] == ' '))
 		return TAWC_EBUSY;
 	struct stat st;
 	r = raw_fstat(fd, &st);
@@ -483,8 +558,7 @@ long tawcroot_shm_migrate_guest_memfd(int fd)
 	if (r != 0) return r > 0 ? TAWC_EBUSY : r;
 	long tf = migrate_prepare(fd, scratch->buf[0]);
 	if (tf < 0) return tf;
-	migrate_commit((int)tf, fds, 1);
-	return 0;
+	return migrate_commit((int)tf, fds, 1, &st);
 }
 
 int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret)

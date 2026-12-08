@@ -408,3 +408,47 @@ test(hosted_proc_fd_ro_reopen_migrates_under_readonly_root)
 	store_teardown();
 	th_teardown(&v);
 }
+
+/* A write to the segment while it is copied to the file (here: during
+ * the copy's first pwrite) must not be lost: the migration notices the
+ * change and leaves the segment as it was. */
+static int g_seg_fd = -1, g_wrote;
+static bool write_during_copy(long nr, const long args[6], long *ret)
+{
+	if (deny_memfd_reopen(nr, args, ret)) return true;
+	if (nr == TAWC_SYS_pwrite64 && !g_wrote && g_seg_fd >= 0) {
+		g_wrote = 1;
+		/* A sleep so the write's mtime differs from the copy's. */
+		usleep(20000);
+		(void)!pwrite(g_seg_fd, "b", 1, 1);
+	}
+	return false;
+}
+
+test(hosted_shm_ro_reopen_aborts_if_written_during_copy)
+{
+	th_view v;
+	th_setup(&v, "shm-race");
+	long a = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/rc",
+			O_RDWR | O_CREAT | O_EXCL, 0600, 0, 0);
+	test_true(a >= 0);
+	test_int_eq(write((int)a, "a", 1), 1);
+	g_seg_fd = (int)a;
+	g_wrote = 0;
+	tawcroot_test_raw_hook = write_during_copy;
+	long b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/rc", O_RDONLY,
+			0, 0, 0);
+	tawcroot_test_raw_hook = deny_memfd_reopen;
+	test_true(b >= 0);
+	test_int_eq(g_wrote, 1);
+	test_true(is_memfd((int)a));
+	char buf[2] = { 0 };
+	test_int_eq(pread((int)b, buf, 2, 0), 2);
+	test_true(buf[0] == 'a' && buf[1] == 'b');
+	g_seg_fd = -1;
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/rc",
+			   0, 0, 0, 0), 0);
+	test_int_eq(close((int)a), 0);
+	test_int_eq(close((int)b), 0);
+	th_teardown(&v);
+}

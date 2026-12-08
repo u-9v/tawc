@@ -1175,6 +1175,7 @@ struct pshm {
 	int used;
 	char name[IPC_PSHM_NAME + 1];
 	int fd;
+	uint64_t dev, ino;     /* the segment's, cached */
 	uint32_t mode;
 	int openers[PSHM_OPENERS];
 	int more;              /* openers overflowed */
@@ -1262,9 +1263,7 @@ static int fd_inode(int fd, uint64_t *dev, uint64_t *ino)
 
 static int same_segment(const struct pshm *a, const struct pshm *b)
 {
-	uint64_t d1, i1, d2, i2;
-	return a == b || (fd_inode(a->fd, &d1, &i1) &&
-			  fd_inode(b->fd, &d2, &i2) && d1 == d2 && i1 == i2);
+	return a == b || (a->dev == b->dev && a->ino == b->ino);
 }
 
 static int pshm_nlink(const struct pshm *e)
@@ -1306,6 +1305,7 @@ static long pshm_open(const struct caller *cl, const struct ipc_req *rq,
 			return TAWC_ENOSPC;
 		}
 		p->fd = (int)fd;
+		(void)fd_inode(p->fd, &p->dev, &p->ino);
 		p->mode = (uint32_t)rq->a[1] & 07777;
 		created = 1;
 	}
@@ -1350,6 +1350,8 @@ static long pshm_link(const struct ipc_req *rq, const char *data, int rename)
 			return TAWC_ENOSPC;
 		}
 		n->fd = (int)fd;
+		n->dev = o->dev;
+		n->ino = o->ino;
 		n->mode = o->mode;
 		for (int i = 0; i < PSHM_OPENERS; i++)
 			n->openers[i] = o->openers[i];
@@ -1394,6 +1396,8 @@ static long pshm_migrate(struct conn *c, const struct caller *cl,
 	if (!rq->a[0]) {
 		uint32_t tok = (uint32_t)rq->a[1];
 		int old = -1;
+		uint64_t ndev = 0, nino = 0;
+		if (in_fd >= 0 && !fd_inode(in_fd, &ndev, &nino)) in_fd = -1;
 		for (int i = 0; tok && i < IPC_PSHM_MAX; i++) {
 			struct pshm *q = &g_pshm[i];
 			if (!q->used || q->hold != tok) continue;
@@ -1405,6 +1409,8 @@ static long pshm_migrate(struct conn *c, const struct caller *cl,
 			if (old < 0) old = q->fd;
 			else tawc_close(q->fd);
 			q->fd = (int)d;
+			q->dev = ndev;
+			q->ino = nino;
 		}
 		if (old >= 0) tawc_close(old);
 		return 0;
@@ -1414,9 +1420,7 @@ static long pshm_migrate(struct conn *c, const struct caller *cl,
 	if (e < 0) return e;
 	struct pshm *p = pshm_find(name);
 	if (!p) return TAWC_ENOENT;
-	uint64_t dev, ino;
-	if (!fd_inode(p->fd, &dev, &ino) || (int64_t)dev != rq->a[1] ||
-	    (int64_t)ino != rq->a[2])
+	if ((int64_t)p->dev != rq->a[1] || (int64_t)p->ino != rq->a[2])
 		return TAWC_EBUSY;
 	for (int i = 0; i < IPC_PSHM_MAX; i++) {
 		struct pshm *q = &g_pshm[i];

@@ -74,12 +74,16 @@ is configured: `O_TMPFILE` needs owner write on the dir, and Arch ships
 - for a `/dev/shm` name: nothing here maps it, and the broker says no
   other process ever received the segment from it (it tracks openers
   per name). The copy to the file is made first; then the broker holds
-  every name of the segment while every fd of ours naming it is
-  replaced in place (each by its own description of the file, keeping
-  its number, access mode, status flags, offset and CLOEXEC), and takes
-  the file as its segment. Other processes' requests on a held name
-  retry for those few syscalls; this process's opens are serialized by
-  a lock. A CLONE_VM child doesn't migrate.
+  every name of the segment, and if the segment didn't change during
+  the copy (size, mtime, ctime), every fd of ours still naming it
+  (collected under the hold) is replaced in place by its own
+  description of the file, keeping its number, access mode, status
+  flags, offset and CLOEXEC; all replacements are made before any is
+  installed. The broker then takes the file as its segment. Other
+  processes' requests on a held name retry for those few syscalls (1 ms
+  sleeps in the handler, then `EINTR` after 2 s, for a migrator that
+  was stopped mid-swap); this process's migrations are serialized. A
+  CLONE_VM child doesn't migrate.
 - a guest `/proc/self/fd` reopen of a `/dev/shm` segment's fd (its
   memfd name gives it away) is refused rather than migrated behind the
   broker's back.

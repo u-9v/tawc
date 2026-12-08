@@ -145,7 +145,8 @@ broker stays up while one exists, as `/dev/shm` keeps names until
 unlink.
 
 Migration is two requests around the client's fd swap (the content
-copy is made before): begin (the segment is still the one the client
+copy is made before, and the client aborts if the segment changed
+meanwhile): begin (the segment is still the one the client
 fstat'ed, and the caller is the only process that received it, under
 every name sharing it) holds those names and returns a token; any
 request on a held name gets `IPC_BUSY` and retries; end presents the
@@ -182,4 +183,6 @@ Also listed in status.md:
   its tables are cut at the reply size (~500 rows).
 - A read-only open of a `/dev/shm` name another process also opened
   gets an `O_RDWR` description on Android (a shared segment isn't
-  migrated); its openers are tracked per name, not per fd.
+  migrated); its openers are tracked per name, not per fd, and a
+  CLONE_VM child's opens don't count (its per-call connection closes
+  at once), so a segment only it still holds can be migrated.
