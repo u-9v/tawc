@@ -47,11 +47,16 @@ long tawcroot_rewind(ucontext_t *uc)
 
 enum { S_FREE, S_FILLING, S_LIVE };
 
+/* What claims and fork children scan, kept compact: the bulky part of a
+ * slot (g_data) is only touched for the slots in use. */
 struct slot {
 	uint32_t state;
 	uint32_t gen;
 	int32_t  tgid, tid;
 	uint64_t seq;
+};
+
+struct slot_data {
 	uint32_t post;
 	uint32_t len;
 	tawcroot_syscall_args orig;
@@ -60,6 +65,7 @@ struct slot {
 };
 
 static struct slot g_slots[N_SLOTS];
+static struct slot_data g_data[N_SLOTS];
 static uint64_t g_slot_seq;
 static int g_finishing = -1;   /* the slot a fork child is finishing */
 
@@ -135,7 +141,7 @@ long tawcroot_handoff_begin(struct tawc_handoff *h)
 	int i = slot_claim();
 	if (i < 0) return TAWC_EAGAIN;
 	h->idx = i;
-	h->scratch = g_slots[i].scratch;
+	h->scratch = g_data[i].scratch;
 	return 0;
 }
 
@@ -154,10 +160,11 @@ long tawcroot_handoff_commit(ucontext_t *uc, struct tawc_handoff *h, long nr,
 		return TAWC_EINVAL;
 	}
 	struct slot *s = &g_slots[h->idx];
-	tawcroot_arch_read_args(uc, &s->orig);
-	s->post = (uint32_t)post;
-	s->len = (uint32_t)len;
-	tawcroot_arch_frame_save(uc, s->frame);
+	struct slot_data *d = &g_data[h->idx];
+	tawcroot_arch_read_args(uc, &d->orig);
+	d->post = (uint32_t)post;
+	d->len = (uint32_t)len;
+	tawcroot_arch_frame_save(uc, d->frame);
 	uint64_t token = TOKEN_MAGIC << 48 | (uint64_t)s->gen << 16 |
 			 (uint64_t)h->idx;
 	__atomic_store_n(&s->state, S_LIVE, __ATOMIC_RELEASE);
@@ -193,12 +200,14 @@ int tawcroot_handoff_finish(ucontext_t *uc)
 	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_LIVE ||
 	    __atomic_load_n(&s->gen, __ATOMIC_ACQUIRE) != gen)
 		return 0;
+	struct slot_data *d = &g_data[i];
 	long rv = tawcroot_arch_handoff_result(uc);
-	tawcroot_arch_frame_restore(uc, s->frame);
-	tawcroot_handoff_post_fn fn = s->post ? g_post[s->post] : 0;
+	tawcroot_arch_frame_restore(uc, d->frame);
+	tawcroot_handoff_post_fn fn = d->post < TAWC_HANDOFF_POST_COUNT_ &&
+				      d->post ? g_post[d->post] : 0;
 	if (fn) {
 		g_finishing = i;
-		rv = fn(uc, rv, &s->orig, s->scratch, s->len);
+		rv = fn(uc, rv, &d->orig, d->scratch, d->len);
 		g_finishing = -1;
 	}
 	slot_free(i, gen, S_LIVE);

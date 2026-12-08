@@ -362,8 +362,12 @@ static void att_unlock(void)
 size_t tawcroot_ipc_shm_attached_ids(int *out, size_t cap)
 {
 	size_t n = 0;
-	for (int i = 0; i < N_ATTACH && n < cap; i++)
-		if (g_att[i].addr) out[n++] = g_att[i].id;
+	for (int i = 0; i < N_ATTACH; i++) {
+		if (!g_att[i].addr) continue;
+		if (!out) { n++; continue; }
+		if (n == cap) break;
+		out[n++] = g_att[i].id;
+	}
 	return n;
 }
 
@@ -506,11 +510,14 @@ static long handle_shmctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 
 /* ---------- fork ---------- */
 
-/* A fork-like clone (no CLONE_VM) runs as a handoff so that the child
- * passes through here before any guest code: it drops the copies of
- * its parent's broker connection, wake fds and handoff slots, and
- * resets locks a parent thread may have held at the fork. A child with
- * a stack of its own resumes on it. */
+/* A fork-like clone (no CLONE_VM) is trapped so that the child passes
+ * through here before any guest code: it drops the copies of its
+ * parent's broker connection, wake fds and handoff slots, and resets
+ * locks a parent thread may have held at the fork. A plain fork runs
+ * in the handler (the child returns through this frame). One with a
+ * stack of its own, or CLONE_VFORK (the parent waits for the child's
+ * exec), is a handoff: the child resumes on its stack, the parent's
+ * wait answers signals. */
 static void child_reset(int parent_tid)
 {
 	tawcroot_handoff_fork_child(parent_tid);
@@ -531,16 +538,18 @@ static long clone_post(ucontext_t *uc, long rv,
 	return 0;
 }
 
+#define CLONE_VFORK_ 0x4000
+
 static long clone_handoff(ucontext_t *uc, const long a[6])
 {
-	long rv = tawcroot_handoff(uc, TAWC_SYS_clone, a,
-				   TAWC_HANDOFF_POST_CLONE, 0, 0);
-	if (rv != TAWC_EAGAIN) return rv;
-	/* No slot: a stackless fork can still run here (the child
-	 * returns through this frame); one with a new stack can't. */
-	if (a[1]) return TAWC_EAGAIN;
+	if (a[1] || (a[0] & CLONE_VFORK_)) {
+		long rv = tawcroot_handoff(uc, TAWC_SYS_clone, a,
+					   TAWC_HANDOFF_POST_CLONE, 0, 0);
+		/* No slot: a new stack can't run here. */
+		if (rv != TAWC_EAGAIN || a[1]) return rv;
+	}
 	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
-	rv = TAWC_RAW(TAWC_SYS_clone, a[0], a[1], a[2], a[3], a[4], a[5]);
+	long rv = TAWC_RAW(TAWC_SYS_clone, a[0], a[1], a[2], a[3], a[4], a[5]);
 	if (rv == 0) child_reset(tid);
 	return rv;
 }

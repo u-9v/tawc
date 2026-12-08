@@ -225,7 +225,7 @@ void tawcroot_socket_reset(void)
 /* A fork child: a parent thread may have held the writers' lock. */
 void tawcroot_socket_after_fork(void)
 {
-	g_sock_parents_lock = 0;
+	if (g_sock_parents_lock) g_sock_parents_lock = 0;
 }
 
 /* Tier-3 rendering: `/proc/self/fd/<parent_fd>/<leaf>`. `persist`

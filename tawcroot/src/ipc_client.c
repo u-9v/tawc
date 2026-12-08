@@ -31,6 +31,7 @@
 #include "io.h"
 #include "ipc.h"
 #include "path.h"
+#include "path_scratch.h"
 #include "raw_sys.h"
 #include "resume.h"
 #include "sysnr.h"
@@ -510,14 +511,19 @@ int tawcroot_ipc_wait_expired(const void *scratch, size_t len,
 
 void tawcroot_ipc_after_fork(void)
 {
-	g_lock = 0;
+	/* Every fork comes here: write only what changes (each first
+	 * write is a copy-on-write fault). */
+	if (g_lock) g_lock = 0;
 	/* The parent's connection and wake fds: closing our copies keeps
 	 * the parent's process alive in the broker only as long as the
 	 * parent itself. */
 	drop_conn_locked();
-	g_conn_pid = 0;
-	int ids[64];
-	size_t n = tawcroot_ipc_shm_attached_ids(ids, 64);
+	if (g_conn_pid) g_conn_pid = 0;
+	if (!tawcroot_ipc_shm_attached_ids(0, 0)) return;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	int *ids = (int *)scratch->buf[0];
+	size_t n = tawcroot_ipc_shm_attached_ids(
+		ids, sizeof scratch->buf[0] / sizeof *ids);
 	if (n) {
 		struct ipc_rep rep;
 		if (tawcroot_ipc_call(IPC_OP_SHM_INHERIT, 0, ids,

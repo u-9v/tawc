@@ -144,7 +144,8 @@ void tawcroot_ipc_exec_failed(void);
 /* True for an abstract sun_path the guest may not bind or connect. */
 int tawcroot_ipc_reserved_name(const char *sun_path, long len);
 
-/* SysV shm attach table (syscalls_ipc.c), for fork re-registration. */
+/* SysV shm attach table (syscalls_ipc.c), for fork re-registration;
+ * out == NULL counts. */
 size_t tawcroot_ipc_shm_attached_ids(int *out, size_t cap);
 void tawcroot_ipc_shm_forget_all(void);
 
