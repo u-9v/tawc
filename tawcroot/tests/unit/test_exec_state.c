@@ -27,8 +27,6 @@ test(exec_state_roundtrip_with_extras)
 	const char *src[] = { "/host/a", "/host/b" };
 	const char *dst[] = { "/a", "/b" };
 	const unsigned char ro[] = { 0, 1 };
-	const char *shm_names[] = { "moz-ipc-1", "media-buf" };
-	const int shm_fds[] = { 1042, 1130 };
 	tawc_identity id = { 0 };
 	id.ruid = id.euid = id.suid = id.fsuid = 994;
 	id.rgid = id.egid = id.sgid = id.fsgid = 994;
@@ -38,8 +36,8 @@ test(exec_state_roundtrip_with_extras)
 	tawcroot_exec_state_extras ex = {
 		.exec_fd = 7, .rootfs_host = "/host/root", .store_host = "/s",
 		.n_binds = 2, .bind_src = src, .bind_dst = dst, .bind_ro = ro,
-		.root_ro = 1, .n_shm = 2, .shm_name = shm_names,
-		.shm_fd = shm_fds, .identity = &id, .sigmask = 0x1234,
+		.root_ro = 1, .identity = &id, .sigmask = 0x1234,
+		.ipc_key_dev = 7, .ipc_key_ino = 9, .ipc_fd = 1100,
 	};
 
 	size_t need = tawcroot_exec_state_estimate_bytes("/bin/true", 3, argv,
@@ -71,9 +69,8 @@ test(exec_state_roundtrip_with_extras)
 	test_int_eq(out.bind_ro[0], 0);
 	test_int_eq(out.bind_ro[1], 1);
 	test_int_eq((int)out.root_ro, 1);
-	test_int_eq((int)out.n_shm, 2);
-	test_str_eq(out.shm_name[1], "media-buf");
-	test_int_eq(out.shm_fd[0], 1042);
+	test_int_eq((int)out.ipc_key_ino, 9);
+	test_int_eq(out.ipc_fd, 1100);
 	test_int_eq(out.has_identity, 1);
 	test_int_eq((int)out.identity.fsgid, 994);
 	test_int_eq((int)out.identity.groups[1], 5);
@@ -108,15 +105,12 @@ test(exec_state_writer_limits)
 	                                           1, argv, envp, NULL),
 	            -28 /* ENOSPC */);
 
-	const char *names[TAWCROOT_EXEC_STATE_MAX_SHM + 1];
-	int fds[TAWCROOT_EXEC_STATE_MAX_SHM + 1];
-	for (int i = 0; i < TAWCROOT_EXEC_STATE_MAX_SHM + 1; i++) {
-		names[i] = "n";
-		fds[i] = 1000 + i;
-	}
+	const char *names[TAWCROOT_EXEC_STATE_MAX_BINDS + 1];
+	for (int i = 0; i < TAWCROOT_EXEC_STATE_MAX_BINDS + 1; i++)
+		names[i] = "/n";
 	tawcroot_exec_state_extras ex = {
-		.n_shm = TAWCROOT_EXEC_STATE_MAX_SHM + 1,
-		.shm_name = names, .shm_fd = fds,
+		.n_binds = TAWCROOT_EXEC_STATE_MAX_BINDS + 1,
+		.bind_src = names, .bind_dst = names,
 	};
 	static uint8_t buf[16 * 1024];
 	test_int_eq((int)tawcroot_exec_state_write(buf, sizeof buf, "/p", 1,

@@ -21,11 +21,10 @@ extern "C" {
 #endif
 
 #define TAWCROOT_EXEC_STATE_MAGIC   0x4358454Cu  /* 'LEXC' */
-#define TAWCROOT_EXEC_STATE_VERSION 11
-/* Must hold the whole bind and /dev/shm tables (TAWCROOT_MAX_BINDS,
- * TAWCROOT_SHM_MAX; asserted in exec_handler.c). */
+#define TAWCROOT_EXEC_STATE_VERSION 12
+/* Must hold the whole bind table (TAWCROOT_MAX_BINDS; asserted in
+ * exec_handler.c). */
 #define TAWCROOT_EXEC_STATE_MAX_BINDS 32
-#define TAWCROOT_EXEC_STATE_MAX_SHM   64
 
 typedef struct {
 	uint32_t magic;
@@ -51,11 +50,6 @@ typedef struct {
 	uint32_t bind_dst_off[TAWCROOT_EXEC_STATE_MAX_BINDS];
 	uint8_t  bind_ro[TAWCROOT_EXEC_STATE_MAX_BINDS];
 	uint32_t root_ro;          /* path.h tawcroot_root_ro */
-	/* /dev/shm table; the memfds are non-CLOEXEC, so fd numbers carry
-	 * over verbatim. */
-	uint32_t n_shm;
-	uint32_t shm_name_off[TAWCROOT_EXEC_STATE_MAX_SHM];
-	uint32_t shm_fd[TAWCROOT_EXEC_STATE_MAX_SHM];
 	/* Virtual identity; absent keeps the root defaults. */
 	uint32_t      has_identity;
 	tawc_identity identity;
@@ -87,9 +81,6 @@ typedef struct {
 	const char  *bind_dst[TAWCROOT_EXEC_STATE_MAX_BINDS];
 	unsigned char bind_ro[TAWCROOT_EXEC_STATE_MAX_BINDS];
 	uint32_t     root_ro;
-	uint32_t     n_shm;
-	const char  *shm_name[TAWCROOT_EXEC_STATE_MAX_SHM];
-	int          shm_fd[TAWCROOT_EXEC_STATE_MAX_SHM];
 	int           has_identity;
 	tawc_identity identity;      /* valid iff has_identity */
 	uint64_t      sigmask;
@@ -107,9 +98,6 @@ typedef struct {
 	const char *const *bind_dst;        /* size n_binds */
 	const unsigned char *bind_ro;       /* size n_binds; NULL = all RW */
 	uint32_t           root_ro;
-	uint32_t           n_shm;
-	const char *const *shm_name;        /* size n_shm */
-	const int         *shm_fd;          /* size n_shm */
 	const tawc_identity *identity;      /* may be NULL */
 	uint64_t           sigmask;
 	uint64_t           ipc_key_dev, ipc_key_ino;

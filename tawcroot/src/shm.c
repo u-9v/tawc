@@ -1,19 +1,11 @@
-/* In-handler `/dev/shm` emulation. See include/shm.h.
+/* `/dev/shm` emulation. See include/shm.h.
  *
- * Threading: a single spinlock (`g_shm_lock`) guards the table. The
- * fast path (lookup, mutate) holds it; we also hold it across the
- * memfd_create + dup syscalls in the create path so a racing
- * shm_open(same-name) can't observe a half-initialized slot. Mozilla's
- * IPC SHM is not contended in practice, so contention is effectively
- * zero — fine to keep the lock simple.
- *
- * Internal fd lifecycle: every entry's `fd` lives in the reserved
- * high-fd range (TAWCROOT_RESERVED_FD_BASE..) and is **non-CLOEXEC**
- * so it survives the SIGSYS-handler-driven execveat re-exec. The
- * exec_handler ferries (name, fd) pairs through exec_state; the new
- * tawcroot incarnation calls tawcroot_shm_register to rebuild the
- * table without re-creating the kernel-side memfd objects.
- */
+ * The names are the IPC broker's (ipc.h, notes/tawcroot/ipc-broker.md):
+ * every process of the rootfs shares them, as POSIX requires. A
+ * segment is a broker-held memfd, handed out by SCM_RIGHTS; this file
+ * turns that fd into the guest's (its own description and access mode
+ * where the kernel allows a reopen), and handles the read-only reopen
+ * Android forbids for memfds by migrating the segment to a file. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -23,6 +15,7 @@
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "io.h"
+#include "ipc.h"
 #include "linkstore.h"
 #include "path.h"
 #include "path_scratch.h"
@@ -36,24 +29,6 @@
 #ifndef O_ACCMODE
 # define O_ACCMODE 00000003
 #endif
-
-_Static_assert(__atomic_always_lock_free(sizeof(int), 0),
-	       "int atomics must be lock-free for AS-safety");
-
-static struct tawcroot_shm_entry g_shm[TAWCROOT_SHM_MAX];
-static volatile int              g_shm_lock = 0;
-
-static void shm_lock(void)
-{
-	while (__atomic_test_and_set(&g_shm_lock, __ATOMIC_ACQUIRE)) {
-		/* Tight spin — handler-side, low contention in practice. */
-	}
-}
-
-static void shm_unlock(void)
-{
-	__atomic_clear(&g_shm_lock, __ATOMIC_RELEASE);
-}
 
 /* `/dev/shm` prefix match. POSIX shm names that glibc passes through
  * are always absolute (`shm_open` requires `name[0] == '/'`); the
@@ -92,48 +67,42 @@ int tawcroot_shm_is_dir(const char *path)
 	return 0;
 }
 
-static struct tawcroot_shm_entry *find_entry_locked(const char *name)
+static size_t name_len(const char *name)
 {
-	for (size_t i = 0; i < TAWCROOT_SHM_MAX; i++) {
-		if (g_shm[i].in_use && tawc_streq(g_shm[i].name, name))
-			return &g_shm[i];
+	size_t n = 0;
+	while (name[n]) n++;
+	return n;
+}
+
+/* A broker request about `name`. A name another process is migrating
+ * is busy for the few syscalls that takes (its handler's critical
+ * section): wait it out here. */
+static long broker(uint32_t op, int64_t a0, int64_t a1, const char *data,
+		   size_t len, int *fd, int64_t *v)
+{
+	const int64_t a[6] = { a0, a1, 0, (int64_t)len, 0, 0 };
+	for (int tries = 0; ; tries++) {
+		struct ipc_rep rep;
+		int64_t out = 0;
+		long rv = tawcroot_ipc_call(op, a, data, len, &out, sizeof out,
+					    &rep, fd);
+		if (rv != IPC_BUSY) {
+			if (v) *v = out;
+			return rv;
+		}
+		if (tries >= 5000) return TAWC_EAGAIN;
+		struct { long s, ns; } ts = { 0, 1000000 };
+		(void)TAWC_RAW(TAWC_SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
 	}
-	return 0;
 }
 
-static struct tawcroot_shm_entry *find_free_locked(void)
-{
-	for (size_t i = 0; i < TAWCROOT_SHM_MAX; i++) {
-		if (!g_shm[i].in_use) return &g_shm[i];
-	}
-	return 0;
-}
-
-/* Move `fd` to the high reserved range with F_DUPFD (NOT CLOEXEC) and
- * close the original. Caller adds the new fd to the reserved list.
- * Inheritability is what gives us "survives execveat" — the rest of
- * the reserved range is CLOEXEC, but shm fds need the opposite
- * because there's no host-fs path to re-open them by. */
-static long dup_to_reserved_inheritable(int fd)
-{
-	long r = tawc_fcntl(fd, F_DUPFD, TAWCROOT_RESERVED_FD_BASE);
-	if (r < 0) return r;
-	tawc_close(fd);
-	return r;
-}
-
-/* Hand the guest a fresh open file description on the segment by
- * re-opening the internal fd through /proc/self/fd/<internal> with
- * the guest's requested access mode. A plain F_DUPFD shares ONE file
- * description, so (a) an O_RDONLY opener got a writable fd and (b) all
- * guest fds for a name shared a read/write/lseek offset. The re-open
- * gives a distinct description with the right access mode and its own
- * offset — matching real /dev/shm. Android SELinux denies it for
- * memfds; see reopen_for_guest. Returns the new guest fd or -errno. */
-static long proc_reopen(int internal_fd, int flags)
+/* A reopen of `fd` via /proc/self/fd: the guest's own description and
+ * access mode, as a real /dev/shm open gives. Android SELinux denies it
+ * for memfds; see migrate_ro. */
+static long proc_reopen(int fd, int flags)
 {
 	char path[32];
-	long n = tawc_proc_fd_path(path, sizeof path, internal_fd, 0);
+	long n = tawc_proc_fd_path(path, sizeof path, fd, 0);
 	if (n < 0) return n;
 	int oflags = (flags & O_ACCMODE);
 	if (flags & O_CLOEXEC) oflags |= O_CLOEXEC;
@@ -141,160 +110,92 @@ static long proc_reopen(int internal_fd, int flags)
 }
 
 static long migrate_fds(const int *fds, size_t n);
+static long fds_with_inode(unsigned long dev, unsigned long ino, int *out,
+			   size_t cap, char *buf);
 
-/* proc_reopen, else — for a narrower-mode reopen of a segment this
- * process created — migrate it to a file (which /proc/self/fd can
- * reopen) and retry, else F_DUPFD (degraded but functional: shared
- * offset, access mode = internal's). Caller holds g_shm_lock. */
-static long reopen_for_guest(struct tawcroot_shm_entry *e, int flags)
+/* A narrower-mode open of a memfd segment: if the broker says no other
+ * process ever received it, move it (every fd of ours naming it, and
+ * the broker's) to a file, which /proc/self/fd can reopen. `fd` is
+ * ours from the broker. 0 or -errno (nothing changed). */
+static long migrate_ro(const char *name, int fd)
 {
-	long fd = proc_reopen(e->fd, flags);
-	if (fd >= 0) return fd;
-	if ((flags & O_ACCMODE) != O_RDWR && e->guest_fd >= 0 &&
-	    e->pid == (int)tawc_getpid()) {
-		int fds[2] = { e->guest_fd, e->fd };
-		if (migrate_fds(fds, 2) == 0) {
-			fd = proc_reopen(e->fd, flags);
-			if (fd >= 0) return fd;
-		}
-	}
-	return tawc_fcntl(e->fd,
-			  (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
-}
-
-/* Publish through fdtab's one entry point (it owns the memory ordering
- * for the lock-free readers in the SIGSYS handler). -ENOSPC when the
- * table is full: unrecorded, the trapped close() would forward and the
- * guest could really close our memfd. The table is shared with the
- * rootfs, binds, linkstore and socket parents; shm_unlink gives its
- * slot back. */
-static long add_to_reserved_list(int fd)
-{
-	return tawcroot_fd_record_reserved(fd);
+	struct stat st;
+	long r = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
+	if (r < 0) return r;
+	size_t nl = name_len(name);
+	const int64_t begin[6] = { 1, (int64_t)st.st_dev, (int64_t)st.st_ino,
+				   (int64_t)nl, 0, 0 };
+	struct ipc_rep rep;
+	r = tawcroot_ipc_call(IPC_OP_PSHM_MIGRATE, begin, name, nl, 0, 0, &rep,
+			      0);
+	if (r < 0) return r;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	int fds[64];
+	long n = fds_with_inode(st.st_dev, st.st_ino, fds, 64,
+				scratch->buf[0]);
+	/* Besides `fd`, this process must still hold the segment (its
+	 * creator's fd, say): with none, it may live on only where we
+	 * can't see (a fork child, an SCM_RIGHTS peer). */
+	r = n < 0 ? n : n < 2 ? TAWC_EBUSY : migrate_fds(fds, (size_t)n);
+	/* End: hand the broker the file (or nothing, keeping the memfd). */
+	const int64_t end[6] = { 0, 0, 0, (int64_t)nl, 0, 0 };
+	(void)tawcroot_ipc_call_fd(IPC_OP_PSHM_MIGRATE, end, name, nl,
+				   r == 0 ? fd : -1, &rep);
+	return r;
 }
 
 long tawcroot_shm_open(const char *name, int flags, int mode)
 {
-	(void)mode;
 	if (!name || name[0] == 0) return TAWC_EINVAL;
-	size_t nlen = 0;
-	while (name[nlen]) nlen++;
-	if (nlen > TAWCROOT_SHM_NAME_MAX) return TAWC_ENAMETOOLONG;
+	size_t nl = name_len(name);
+	if (nl > TAWCROOT_SHM_NAME_MAX) return TAWC_ENAMETOOLONG;
 
-	int has_create = (flags & O_CREAT)   != 0;
-	int has_excl   = (flags & O_EXCL)    != 0;
-	int has_trunc  = (flags & O_TRUNC)   != 0;
+	int fd = -1;
+	long r = broker(IPC_OP_PSHM_OPEN, flags, mode, name, nl, &fd, 0);
+	if (r < 0) return r;
+	if (fd < 0) return TAWC_EIO;
 
-	long guest_fd = -1;
-
-	shm_lock();
-	struct tawcroot_shm_entry *e = find_entry_locked(name);
-	if (e) {
-		if (has_create && has_excl) {
-			shm_unlock();
-			return TAWC_EEXIST;
-		}
-		/* Re-open a guest-facing fd from the internal fd UNDER THE
-		 * LOCK so a concurrent unlink+create-different-name can't
-		 * recycle the kernel slot underneath us. Re-open (not dup)
-		 * gives the guest its own file description + access mode. */
-		guest_fd = reopen_for_guest(e, flags);
-		shm_unlock();
-		if (guest_fd < 0) return guest_fd;
+	long g = proc_reopen(fd, flags);
+	if (g < 0 && (flags & O_ACCMODE) != O_RDWR &&
+	    migrate_ro(name, fd) == 0)
+		g = proc_reopen(fd, flags);
+	if (g >= 0) {
+		tawc_close(fd);
 	} else {
-		if (!has_create) {
-			shm_unlock();
-			return TAWC_ENOENT;
-		}
-		struct tawcroot_shm_entry *slot = find_free_locked();
-		if (!slot) {
-			shm_unlock();
-			return TAWC_ENOSPC;
-		}
-
-		/* Hold the lock across create + the dup-for-guest so a racing
-		 * shm_open(same-name) can't observe a half-built slot, and
-		 * a racing unlink can't close our internal fd before the
-		 * caller's dup is established. */
-		long src = tawc_memfd_create(name, MFD_ALLOW_SEALING);
-		if (src < 0) {
-			shm_unlock();
-			return src;
-		}
-		long internal = dup_to_reserved_inheritable((int)src);
-		if (internal < 0) {
-			tawc_close((int)src);
-			shm_unlock();
-			return internal;
-		}
-		long rr = add_to_reserved_list((int)internal);
-		if (rr < 0) {
-			tawc_close((int)internal);
-			shm_unlock();
-			return rr;
-		}
-		guest_fd = proc_reopen((int)internal, flags);
-		if (guest_fd < 0)
-			guest_fd = tawc_fcntl((int)internal,
-					      (flags & O_CLOEXEC)
-					      ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
-		if (guest_fd < 0) {
-			tawcroot_fd_forget_reserved((int)internal);
-			tawc_close((int)internal);
-			shm_unlock();
-			return guest_fd;
-		}
-
-		for (size_t i = 0; i < nlen; i++) slot->name[i] = name[i];
-		slot->name[nlen] = 0;
-		slot->fd = (int)internal;
-		slot->guest_fd = (int)guest_fd;
-		slot->pid = (int)tawc_getpid();
-		slot->in_use = 1;
-		shm_unlock();
+		/* Degraded but working: the broker's description (shared
+		 * offset, O_RDWR) — a segment another process holds can't
+		 * be migrated. */
+		g = fd;
+		if (!(flags & O_CLOEXEC)) (void)tawc_fcntl(fd, F_SETFD, 0);
 	}
-
-	/* ftruncate the GUEST fd (independent lifetime from the table's
-	 * internal fd) so a concurrent unlink can't redirect it. */
-	if (has_trunc) {
-		long tr = TAWC_RAW(TAWC_SYS_ftruncate, guest_fd, 0,
-				   0, 0, 0, 0);
+	if (flags & O_TRUNC) {
+		long tr = TAWC_RAW(TAWC_SYS_ftruncate, g, 0, 0, 0, 0, 0);
 		if (tr < 0) {
-			tawc_close((int)guest_fd);
+			tawc_close((int)g);
 			return tr;
 		}
 	}
-	return guest_fd;
+	return g;
 }
 
 long tawcroot_shm_unlink(const char *name)
 {
 	if (!name || name[0] == 0) return TAWC_EINVAL;
-	int internal_fd = -1;
-	shm_lock();
-	struct tawcroot_shm_entry *e = find_entry_locked(name);
-	if (!e) {
-		shm_unlock();
-		return TAWC_ENOENT;
-	}
-	internal_fd = e->fd;
-	e->in_use = 0;
-	e->fd = -1;
-	e->guest_fd = -1;
-	e->name[0] = 0;
-	shm_unlock();
+	return broker(IPC_OP_PSHM_UNLINK, 0, 0, name, name_len(name), 0, 0);
+}
 
-	/* Close our internal fd. The kernel-side memfd object stays
-	 * alive as long as the guest holds its dup — POSIX shm
-	 * "segment lives until the last fd closes" semantics. Drop the
-	 * reserved-table entry FIRST: once the fd is closed the kernel can
-	 * hand that number to the guest, and a stale entry would make us
-	 * lie about a descriptor the guest owns. */
-	if (internal_fd >= 0) {
-		tawcroot_fd_forget_reserved(internal_fd);
-		(void)tawc_close(internal_fd);
-	}
-	return 0;
+long tawcroot_shm_link(const char *old, const char *nw, int rename,
+		       int noreplace)
+{
+	size_t ol = name_len(old), nl = name_len(nw);
+	if (ol > TAWCROOT_SHM_NAME_MAX || nl > TAWCROOT_SHM_NAME_MAX)
+		return TAWC_ENAMETOOLONG;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *buf = scratch->buf[3];
+	for (size_t i = 0; i < ol; i++) buf[i] = old[i];
+	for (size_t i = 0; i < nl; i++) buf[ol + i] = nw[i];
+	return broker(rename ? IPC_OP_PSHM_RENAME : IPC_OP_PSHM_LINK,
+		      (int64_t)ol, noreplace, buf, ol + nl, 0, 0);
 }
 
 /* ---------- migration to file backing ---------- */
@@ -318,11 +219,12 @@ static int in_list(int fd, const int *fds, size_t n)
 	return 0;
 }
 
-/* 1 if an open fd outside `fds` refers to (dev, ino), 0 if none,
- * -errno if the scan failed. `buf` is one scratch buffer. */
-static long other_fd_has_inode(const int *fds, size_t nfds,
-			       unsigned long dev, unsigned long ino,
-			       char *buf)
+/* Scan /proc/self/fd for fds naming (dev, ino). With `out`, collect
+ * them (up to `cap`; -E2BIG past it) and return the count; without,
+ * return 1 if one outside `fds` exists. -errno if the scan failed.
+ * `buf` is one scratch buffer. */
+static long scan_fds(const int *fds, size_t nfds, unsigned long dev,
+		     unsigned long ino, int *out, size_t cap, char *buf)
 {
 	long dfd = tawc_openat(AT_FDCWD, "/proc/self/fd",
 			       O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
@@ -348,11 +250,18 @@ static long other_fd_has_inode(const int *fds, size_t nfds,
 			if (k < 0 || k == dfd || in_list((int)k, fds, nfds))
 				continue;
 			struct stat st;
-			if (raw_fstat((int)k, &st) == 0 &&
-			    st.st_dev == dev && st.st_ino == ino) {
+			if (raw_fstat((int)k, &st) != 0 || st.st_dev != dev ||
+			    st.st_ino != ino)
+				continue;
+			if (!out) {
 				found = 1;
 				goto out;
 			}
+			if ((size_t)found >= cap) {
+				found = TAWC_E2BIG;
+				goto out;
+			}
+			out[found++] = (int)k;
 		}
 	}
 out:
@@ -441,6 +350,12 @@ static long copy_contents(int src, int dst, long size, char *buf)
 	return 0;
 }
 
+static long fds_with_inode(unsigned long dev, unsigned long ino, int *out,
+			   size_t cap, char *buf)
+{
+	return scan_fds(0, 0, dev, ino, out, cap, buf);
+}
+
 /* Move the memfd behind `fds` (all naming one inode) onto a fresh
  * file: dup3 it over each fd so holders keep their numbers, CLOEXEC
  * state, status flags and offset. Refuses (-EBUSY) when the memfd is
@@ -467,7 +382,7 @@ static long migrate_fds(const int *fds, size_t n)
 	if (root_fd < 0) return TAWC_ENOENT;
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	r = other_fd_has_inode(fds, n, st.st_dev, st.st_ino, scratch->buf[0]);
+	r = scan_fds(fds, n, st.st_dev, st.st_ino, 0, 0, scratch->buf[0]);
 	if (r == 0) r = maps_has_inode(st.st_dev, st.st_ino, scratch->buf[0]);
 	if (r != 0) return r > 0 ? TAWC_EBUSY : r;
 
@@ -573,13 +488,11 @@ void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 	 * id the entries report, and one probe serves the process
 	 * lifetime. Without it, systemd chase()ing into /dev/shm
 	 * EUNATCHes at the dir step (see tawcroot_statx_fill_mnt_id).
-	 * The unsynchronized cache is benign: every racer computes and
-	 * stores the same value. */
+	 * Two flags, not a 0-means-unprobed sentinel: shm_mnt is
+	 * kernel-internal and its id genuinely can be 0. Racing probers
+	 * all store identical values, so the unordered writes are
+	 * benign. */
 	if (mask & (STATX_MNT_ID | STATX_MNT_ID_UNIQUE)) {
-		/* Two flags, not a 0-means-unprobed sentinel: shm_mnt is
-		 * kernel-internal and its id genuinely can be 0. Racing
-		 * probers all store identical values, so the unordered
-		 * writes are benign. */
 		static uint64_t shm_mnt_id_cache;
 		static int shm_mnt_id_known;
 		if (!shm_mnt_id_known) {
@@ -600,20 +513,31 @@ void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 	}
 }
 
-long tawcroot_shm_stat_name(const char *name, struct stat *out)
+/* The segment behind `name` (not counted as an open) and its mode. */
+static long peek(const char *name, uint32_t *mode)
 {
 	if (!name) return TAWC_EINVAL;
-	shm_lock();
-	struct tawcroot_shm_entry *e = find_entry_locked(name);
-	int fd = e ? e->fd : -1;
-	shm_unlock();
-	if (fd < 0) return TAWC_ENOENT;
+	int fd = -1;
+	int64_t m = 0;
+	long r = broker(IPC_OP_PSHM_PEEK, 0, 0, name, name_len(name), &fd,
+			&m);
+	if (r < 0) return r;
+	if (fd < 0) return TAWC_EIO;
+	*mode = (uint32_t)m & 07777;
+	return fd;
+}
 
+long tawcroot_shm_stat_name(const char *name, struct stat *out)
+{
+	uint32_t mode;
+	long fd = peek(name, &mode);
+	if (fd < 0) return fd;
 	memset(out, 0, sizeof *out);
 	long rv = TAWC_RAW(TAWC_SYS_fstatat, fd, (long)"", (long)out,
 			   AT_EMPTY_PATH, 0, 0);
+	tawc_close((int)fd);
 	if (rv < 0) return rv;
-	out->st_mode = S_IFREG | 0600;
+	out->st_mode = S_IFREG | mode;
 	out->st_uid = 0;
 	out->st_gid = 0;
 	return 0;
@@ -622,26 +546,24 @@ long tawcroot_shm_stat_name(const char *name, struct stat *out)
 long tawcroot_shm_statx_name(const char *name, struct statx *out,
 			     unsigned int mask)
 {
-	if (!name) return TAWC_EINVAL;
-	shm_lock();
-	struct tawcroot_shm_entry *e = find_entry_locked(name);
-	int fd = e ? e->fd : -1;
-	shm_unlock();
-	if (fd < 0) return TAWC_ENOENT;
-
+	uint32_t mode;
+	long fd = peek(name, &mode);
+	if (fd < 0) return fd;
 	memset(out, 0, sizeof *out);
-	long rv = tawc_statx(fd, "", AT_EMPTY_PATH, mask, out);
-	if (rv < 0) return rv;
-	out->stx_mode = (uint16_t)(S_IFREG | 0600);
-	out->stx_uid = 0;
-	out->stx_gid = 0;
-	out->stx_mask |= STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID;
-	/* Pre-5.8 kernels return no STATX_MNT_ID for the memfd; systemd
-	 * chase()ing into /dev/shm EUNATCHes without one (see
-	 * tawcroot_statx_fill_mnt_id). Same shm_mnt id the dir
-	 * synthesizer reports. */
-	tawcroot_statx_fill_mnt_id(fd, NULL, mask, out);
-	return 0;
+	long rv = tawc_statx((int)fd, "", AT_EMPTY_PATH, mask, out);
+	if (rv == 0) {
+		out->stx_mode = (uint16_t)(S_IFREG | mode);
+		out->stx_uid = 0;
+		out->stx_gid = 0;
+		out->stx_mask |= STATX_TYPE | STATX_MODE | STATX_UID |
+				 STATX_GID;
+		/* Pre-5.8 kernels return no STATX_MNT_ID for the memfd;
+		 * systemd chase()ing into /dev/shm EUNATCHes without one
+		 * (see tawcroot_statx_fill_mnt_id). */
+		tawcroot_statx_fill_mnt_id((int)fd, NULL, mask, out);
+	}
+	tawc_close((int)fd);
+	return rv;
 }
 
 long tawcroot_shm_access_dir(void)
@@ -651,79 +573,9 @@ long tawcroot_shm_access_dir(void)
 
 long tawcroot_shm_access_name(const char *name)
 {
-	if (!name) return TAWC_EINVAL;
-	shm_lock();
-	struct tawcroot_shm_entry *e = find_entry_locked(name);
-	int present = (e != 0);
-	shm_unlock();
-	return present ? 0 : TAWC_ENOENT;
-}
-
-/* ---------- exec_state ferry ---------- */
-
-size_t tawcroot_shm_export_all(char (*names_out)[TAWCROOT_SHM_NAME_MAX + 1],
-			       int *fds_out, size_t cap)
-{
-	size_t n = 0;
-	shm_lock();
-	for (size_t i = 0; i < TAWCROOT_SHM_MAX && n < cap; i++) {
-		if (!g_shm[i].in_use) continue;
-		/* COPY the name bytes while the lock is held. Returning
-		 * pointers into the live table let a concurrent shm_unlink
-		 * (name[0] = 0) or slot reuse garble the name between
-		 * export and serialization. */
-		size_t k = 0;
-		while (g_shm[i].name[k]) {
-			names_out[n][k] = g_shm[i].name[k];
-			k++;
-		}
-		names_out[n][k] = 0;
-		fds_out[n] = g_shm[i].fd;
-		n++;
-	}
-	shm_unlock();
-	return n;
-}
-
-long tawcroot_shm_register(const char *name, int fd)
-{
-	if (!name || name[0] == 0 || fd < 0) return TAWC_EINVAL;
-	size_t nlen = 0;
-	while (name[nlen]) nlen++;
-	if (nlen > TAWCROOT_SHM_NAME_MAX) return TAWC_ENAMETOOLONG;
-
-	shm_lock();
-	if (find_entry_locked(name)) {
-		shm_unlock();
-		return TAWC_EEXIST;
-	}
-	struct tawcroot_shm_entry *slot = find_free_locked();
-	if (!slot) {
-		shm_unlock();
-		return TAWC_ENOSPC;
-	}
-	for (size_t i = 0; i < nlen; i++) slot->name[i] = name[i];
-	slot->name[nlen] = 0;
-	slot->fd = fd;
-	/* The creator's guest fd isn't ferried: no migration after exec. */
-	slot->guest_fd = -1;
-	slot->pid = 0;
-	slot->in_use = 1;
-	/* Unprotected if the table is full: failing here would kill the
-	 * guest after its exec, and losing the segment is worse. */
-	(void)add_to_reserved_list(fd);
-	shm_unlock();
+	uint32_t mode;
+	long fd = peek(name, &mode);
+	if (fd < 0) return fd;
+	tawc_close((int)fd);
 	return 0;
-}
-
-void tawcroot_shm_reset(void)
-{
-	shm_lock();
-	for (size_t i = 0; i < TAWCROOT_SHM_MAX; i++) {
-		g_shm[i].in_use = 0;
-		g_shm[i].fd = -1;
-		g_shm[i].guest_fd = -1;
-		g_shm[i].name[0] = 0;
-	}
-	shm_unlock();
 }

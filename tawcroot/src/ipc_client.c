@@ -390,6 +390,31 @@ long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
 	return r < 0 ? r : rep->rv;
 }
 
+long tawcroot_ipc_call_fd(uint32_t op, const int64_t a[6], const void *data,
+			  size_t len, int pass_fd, struct ipc_rep *rep)
+{
+	long fd, r;
+	if (foreign_process()) {
+		fd = open_conn();
+		if (fd < 0) return fd;
+		r = round_trip((int)fd, op, a, data, len, pass_fd, 0, 0, rep,
+			       0);
+		g_pending[0] = -1;
+		tawc_close((int)fd);
+		return r < 0 ? TAWC_EIDRM : rep->rv;
+	}
+	lock();
+	fd = conn_locked();
+	r = fd < 0 ? fd : round_trip((int)fd, op, a, data, len, pass_fd, 0, 0,
+				     rep, 0);
+	if (fd >= 0 && r < 0) {
+		drop_conn_locked();
+		r = TAWC_EIDRM;
+	}
+	unlock();
+	return r < 0 ? r : rep->rv;
+}
+
 /* ---------- wake slots ---------- */
 
 int tawcroot_ipc_wake_slot(void)

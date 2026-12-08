@@ -46,6 +46,9 @@ static const struct {
 	{ "rtnl_emu.c", "ioctl", 3, "SIOCGIF* on an inet socket" },
 	{ "rtnl_emu.c", "recvfrom", 1, "kernel netlink reply" },
 	{ "rtnl_emu.c", "sendto", 2, "MSG_DONTWAIT / kernel netlink" },
+	{ "shm.c", "nanosleep", 1, "1 ms retries while another process "
+				   "migrates a segment (its handler's "
+				   "critical section)" },
 	{ "syscalls_fd.c", "fcntl", 2, "non-lock cmds; lock waits are "
 				       "handoffs" },
 	{ "syscalls_ioctl.c", "ioctl", 5, "gets, netdev; termios2 sets are "

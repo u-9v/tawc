@@ -240,9 +240,6 @@ void tawcroot_loader_exec_child(int state_fd)
 			.bind_ro          = st.bind_ro,
 			.n_binds          = st.n_binds,
 			.store_host_path  = st.store_host,
-			.shm_names        = st.shm_name,
-			.shm_fds          = st.shm_fd,
-			.n_shm            = st.n_shm,
 			.sigmask          = st.sigmask & ~SIGSYS_BIT,
 		};
 		tawcroot_supervisor_init(&sa);

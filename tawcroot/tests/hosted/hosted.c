@@ -161,7 +161,6 @@ void th_view_teardown_impl(TestCtx *test_ctx, th_view *v)
 	tawcroot_rootfs_host_path[0] = 0;
 	tawcroot_rootfs_host_path_len = 0;
 	tawcroot_set_guest_exe_path(NULL);
-	tawcroot_shm_reset();
 	/* Tier-3 socket parent fds were closed by the reserved loop
 	 * above; drop the table entries that pointed at them. */
 	tawcroot_socket_reset();

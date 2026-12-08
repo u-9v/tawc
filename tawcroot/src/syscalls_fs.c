@@ -949,14 +949,35 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 	void *out = (void *)(uintptr_t)args->b;
 	if (!out) return TAWC_EFAULT;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	struct fs_path t;
-	long e = tawcroot_fs_translate_at(scratch, 0, AT_FDCWD,
-					  (const char *)(uintptr_t)args->a,
-					  TAWCROOT_PATH_FOLLOW,
-					  TAWCROOT_PATH_INTENT_READ, &t);
-	if (!e) e = tawcroot_fs_proc_path(scratch, t.fd, tawcroot_fs_arg(&t));
+	long e = tawcroot_fs_fetch_path(scratch, 0,
+					(const char *)(uintptr_t)args->a);
 	if (e) return e;
 	struct tawc_statfs64 local;
+	/* /dev/shm is the memfd mount: its numbers come from a probe
+	 * memfd (Python's multiprocessing heap checks free space). */
+	const char *shm_name;
+	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
+	if (kind != SHM_PEEK_NONE) {
+		if (kind == SHM_PEEK_NAME) {
+			long a = tawcroot_shm_access_name(shm_name);
+			if (a < 0) return a;
+		}
+		long pfd = tawc_memfd_create("tawcroot-statfs-probe",
+					     MFD_CLOEXEC);
+		if (pfd < 0) return pfd;
+		long rv = TAWC_RAW(TAWC_SYS_fstatfs, pfd, (long)&local, 0, 0,
+				   0, 0);
+		tawc_close((int)pfd);
+		if (rv != 0) return rv;
+		long ce = tawc_copy_to_guest(out, &local, sizeof local);
+		return ce < 0 ? ce : 0;
+	}
+	struct fs_path t;
+	e = tawcroot_fs_translate_local(scratch, 0, AT_FDCWD,
+					TAWCROOT_PATH_FOLLOW,
+					TAWCROOT_PATH_INTENT_READ, &t);
+	if (!e) e = tawcroot_fs_proc_path(scratch, t.fd, tawcroot_fs_arg(&t));
+	if (e) return e;
 	long rv = TAWC_RAW(TAWC_SYS_statfs, (long)scratch->buf[2],
 			   (long)&local, 0, 0, 0, 0);
 	if (rv != 0) return rv;

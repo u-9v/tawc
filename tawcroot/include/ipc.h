@@ -1,9 +1,11 @@
-/* SysV IPC through a per-rootfs broker (notes/tawcroot/ipc-broker.md).
+/* SysV IPC and POSIX /dev/shm names through a per-rootfs broker
+ * (notes/tawcroot/ipc-broker.md).
  *
  * Android kernels have no CONFIG_SYSVIPC, and tawcroot's handler only
  * sees one process. The broker is a tawcroot process (`--ipc-broker`)
  * that plays the kernel's part for the objects every guest process of
- * a rootfs shares: message queues, semaphore sets, shared memory.
+ * a rootfs shares: message queues, semaphore sets, shared memory, and
+ * the /dev/shm namespace.
  * Clients talk to it over a SOCK_SEQPACKET connection on an abstract
  * socket named after the rootfs (ipc_client.c); requests are answered
  * at once, never parked. A call that must wait gets IPC_WOULD_BLOCK and
@@ -32,6 +34,12 @@
 #define IPC_SHMMNI    4096
 #define IPC_SHMMAX    (0x7fffffffffffffffUL - (1UL << 24))
 #define IPC_SHMALL    (0x7fffffffffffffffUL - (1UL << 24))
+#define IPC_PSHM_MAX  4096    /* /dev/shm names */
+#define IPC_PSHM_NAME 255
+
+/* rv of a /dev/shm request on a name another process is migrating
+ * (shm.c): retry shortly. */
+#define IPC_BUSY (-100001L)
 
 /* The largest request or reply payload (semctl SETALL/GETALL of a full
  * set, IPC_SEMMSL shorts, plus slack). */
@@ -55,6 +63,13 @@ enum ipc_op {
 	IPC_OP_SHMCTL,          /* id, cmd; data in/out */
 	IPC_OP_SHM_INHERIT,     /* data: int ids[] attached in a fork child */
 	IPC_OP_SEM_NSEMS,       /* id -> nsems, no permission check */
+	IPC_OP_PSHM_OPEN,       /* flags, mode; data: name -> fd, rv 1 created */
+	IPC_OP_PSHM_PEEK,       /* data: name -> fd, v[0] mode (for stat) */
+	IPC_OP_PSHM_UNLINK,     /* data: name */
+	IPC_OP_PSHM_LINK,       /* a[0] old len; data: old new */
+	IPC_OP_PSHM_RENAME,     /* a[0] old len, a[1] noreplace; data: old new */
+	IPC_OP_PSHM_MIGRATE,    /* a[0] 1 begin (a[1] dev, a[2] ino) / 0 end
+				 * (SCM_RIGHTS: the new fd, or none) */
 	IPC_OP_PROC_LIST,       /* a[0] kind -> data: /proc/sysvipc text */
 	IPC_OP_COUNT_
 };
@@ -107,6 +122,10 @@ void tawcroot_ipc_get_key(uint64_t *dev, uint64_t *ino);
 long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
 		       size_t len, void *out, size_t out_cap,
 		       struct ipc_rep *rep, int *out_fd);
+
+/* The same, passing `pass_fd` (-1: none) by SCM_RIGHTS. */
+long tawcroot_ipc_call_fd(uint32_t op, const int64_t a[6], const void *data,
+			  size_t len, int pass_fd, struct ipc_rep *rep);
 
 /* The calling thread's wake slot, registering one if needed;
  * IPC_NO_WAKE when none can be had. */

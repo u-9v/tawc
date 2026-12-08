@@ -183,6 +183,7 @@
 #define TAWC_SYS_epoll_ctl           __NR_epoll_ctl
 #define TAWC_SYS_wait4               __NR_wait4
 #define TAWC_SYS_tgkill              __NR_tgkill
+#define TAWC_SYS_nanosleep           __NR_nanosleep
 #define TAWC_SYS_msgget              __NR_msgget
 #define TAWC_SYS_msgsnd              __NR_msgsnd
 #define TAWC_SYS_msgrcv              __NR_msgrcv

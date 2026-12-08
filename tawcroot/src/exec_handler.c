@@ -25,7 +25,6 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
-#include "shm.h"
 #include "signal_shadow.h"
 #include "syscalls_fs.h"
 #include "tawc_string.h"
@@ -43,8 +42,6 @@
 
 _Static_assert(TAWCROOT_EXEC_STATE_MAX_BINDS == TAWCROOT_MAX_BINDS,
                "exec_state must carry every bind");
-_Static_assert(TAWCROOT_EXEC_STATE_MAX_SHM == TAWCROOT_SHM_MAX,
-               "exec_state must carry every shm entry");
 
 /* Everything prepare() stages, in a slot claimed per exec (handlers
  * run concurrently on several threads, and a CLONE_VM child shares our
@@ -70,9 +67,6 @@ struct exec_scratch {
 	const char   *bind_dst[TAWCROOT_MAX_BINDS];
 	unsigned char bind_ro[TAWCROOT_MAX_BINDS];
 	struct tawcroot_view_snap view;
-	char          shm_name[TAWCROOT_SHM_MAX][TAWCROOT_SHM_NAME_MAX + 1];
-	const char   *shm_name_ptr[TAWCROOT_SHM_MAX];
-	int           shm_fd[TAWCROOT_SHM_MAX];
 	tawcroot_exec_state_header hdr;
 	/* Buffered writes to the state memfd: out[0] lands at out_off. */
 	int           out_fd;
@@ -524,7 +518,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 	}
 
 	/* (5) Per-process state --exec-child re-establishes: identity,
-	 * signal mask and, in rootfs mode, the view (rootfs, binds, shm,
+	 * signal mask and, in rootfs mode, the view (rootfs, binds,
 	 * linkstore). */
 	tawc_identity ident_snap;
 	tawcroot_identity_get(&ident_snap);
@@ -560,16 +554,6 @@ static long prepare(struct exec_scratch *s, const char *path,
 		extras.bind_dst = s->bind_dst;
 		extras.bind_ro  = s->bind_ro;
 		extras.root_ro  = (uint32_t)s->view.root_ro;
-
-		/* The shm memfds are non-CLOEXEC: the child re-registers
-		 * the same fd numbers. */
-		size_t shm_n = tawcroot_shm_export_all(s->shm_name, s->shm_fd,
-		                                       TAWCROOT_SHM_MAX);
-		for (size_t i = 0; i < shm_n; i++)
-			s->shm_name_ptr[i] = s->shm_name[i];
-		extras.n_shm    = (uint32_t)shm_n;
-		extras.shm_name = s->shm_name_ptr;
-		extras.shm_fd   = s->shm_fd;
 	}
 
 	if (r == 0) {

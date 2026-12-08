@@ -1,6 +1,6 @@
 /* Per-process supervisor bootstrap, shared by the top-level entry
  * (tawcroot_rootfs_init) and --exec-child (loader_exec.c): rootfs
- * view, bind table, shm table, linkstore, dispatch table, SIGSYS
+ * view, bind table, linkstore, dispatch table, SIGSYS
  * handler, signal mask, /proc/self/exe stash. The top-level entry also
  * sets no_new_privs and installs the seccomp filter afterwards; both
  * carry over execve.
@@ -28,12 +28,6 @@ struct tawcroot_supervisor_args {
 	 * not the store). */
 	const char *store_host_path;
 
-	/* Inherited /dev/shm table (open memfds) to re-register; empty at
-	 * the top-level entry. */
-	const char *const *shm_names;
-	const int        *shm_fds;
-	size_t              n_shm;
-
 	/* Signal mask to install (never SIGSYS): 0 at the top-level entry,
 	 * the guest's pre-exec mask in --exec-child. */
 	uint64_t sigmask;
@@ -45,7 +39,6 @@ struct tawcroot_supervisor_args {
  *   92  usercopy probe failed
  *   93  bind add failed (some entry)
  *   94  install handler failed
- *   95  shm register failed (some entry)
  */
 void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args);
 
