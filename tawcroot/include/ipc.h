@@ -1,10 +1,9 @@
-/* SysV IPC and shared POSIX shm names through a per-rootfs broker
- * (notes/tawcroot/ipc-broker.md).
+/* SysV IPC through a per-rootfs broker (notes/tawcroot/ipc-broker.md).
  *
  * Android kernels have no CONFIG_SYSVIPC, and tawcroot's handler only
  * sees one process. The broker is a tawcroot process (`--ipc-broker`)
  * that plays the kernel's part for the objects every guest process of
- * a rootfs shares: message queues, semaphore sets, SysV and POSIX shm.
+ * a rootfs shares: message queues, semaphore sets, shared memory.
  * Clients talk to it over a SOCK_SEQPACKET connection on an abstract
  * socket named after the rootfs (ipc_client.c); requests are answered
  * at once, never parked. A call that must wait gets IPC_WOULD_BLOCK and
@@ -33,7 +32,6 @@
 #define IPC_SHMMNI    4096
 #define IPC_SHMMAX    (0x7fffffffffffffffUL - (1UL << 24))
 #define IPC_SHMALL    (0x7fffffffffffffffUL - (1UL << 24))
-#define IPC_PSHM_NAME 255
 
 /* The largest request or reply payload (semctl SETALL/GETALL of a full
  * set, IPC_SEMMSL shorts, plus slack). */
@@ -56,14 +54,13 @@ enum ipc_op {
 	IPC_OP_SHMDT,           /* id */
 	IPC_OP_SHMCTL,          /* id, cmd; data in/out */
 	IPC_OP_SHM_INHERIT,     /* data: int ids[] attached in a fork child */
-	IPC_OP_PSHM_OPEN,       /* flags, mode; data: name -> fd */
-	IPC_OP_PSHM_UNLINK,     /* data: name */
+	IPC_OP_SEM_NSEMS,       /* id -> nsems, no permission check */
 	IPC_OP_PROC_LIST,       /* a[0] kind -> data: /proc/sysvipc text */
 	IPC_OP_COUNT_
 };
 
-/* rv of a request that must wait: the caller waits on its wake slot and
- * retries. Never seen by guests. */
+/* rv of a request that must wait: the caller waits on its wake slot (or
+ * polls, without one) and retries. Never seen by guests. */
 #define IPC_WOULD_BLOCK (-100000L)
 
 /* No wake slot: a request that would block fails -EAGAIN instead. */
@@ -79,7 +76,7 @@ struct ipc_req {
 };
 
 struct ipc_rep {
-	uint32_t seq;           /* the request's; 0 for a wake notice */
+	uint32_t seq;           /* the request's */
 	uint32_t data_len;
 	int64_t  rv;
 	int64_t  v[2];
@@ -126,9 +123,10 @@ long tawcroot_ipc_wait(void *uc, int slot, int retry_post,
 int tawcroot_ipc_wait_expired(const void *scratch, size_t len,
 			      uint64_t *deadline_ns);
 
-/* Fork child (after a fork-like clone): drop the parent's connection
- * and wake slots, re-register inherited SysV shm attaches. */
-void tawcroot_ipc_after_fork(void);
+/* Fork child (after a fork-like clone; `shared_files`: CLONE_FILES):
+ * drop the parent's connection and wake slots, re-register inherited
+ * SysV shm attaches. */
+void tawcroot_ipc_after_fork(int shared_files);
 
 /* exec: the connection fd to carry in the exec state, or -1 (none, or
  * not this process's: a vfork child). before_exec makes it inheritable

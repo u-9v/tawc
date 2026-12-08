@@ -71,7 +71,7 @@ enum {
  * guest's original call, `scratch` the slot's scratch area. Returns the
  * guest's result, or chains: starts another handoff from `uc` and
  * returns its TAWCROOT_RV_RESUMED (a fallback that must wait too). Must
- * not block. */
+ * not wait without bound (a broker round trip is bounded). */
 typedef long (*tawcroot_handoff_post_fn)(ucontext_t *uc, long rv,
 					 const tawcroot_syscall_args *orig,
 					 void *scratch, size_t len);

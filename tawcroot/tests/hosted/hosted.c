@@ -137,7 +137,7 @@ void th_view_teardown_impl(TestCtx *test_ctx, th_view *v)
 	tawcroot_no_statx = 0;
 	/* The broker connection and wake fds are reserved fds: let the
 	 * IPC client forget them (as a fork child would) first. */
-	tawcroot_ipc_after_fork();
+	tawcroot_ipc_after_fork(0);
 
 	/* Snapshot the bind count before clearing so the bind src trees
 	 * can be removed below. Close every fd the view reserved (rootfs +

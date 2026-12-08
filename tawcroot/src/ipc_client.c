@@ -53,6 +53,12 @@
 static uint64_t g_key_dev, g_key_ino;
 static int g_conn = -1;
 static long g_conn_pid;
+/* This process: set at init, exec and fork. A CLONE_VM child (vfork,
+ * posix_spawn) shares our memory, not our process. */
+static long g_self_pid;
+/* Fds being set up that a fork child must close (it doesn't know them
+ * yet): the connection before it is reserved, a new wake eventfd. */
+static int g_pending[2] = { -1, -1 };
 static uint32_t g_seq;
 static int g_lock;
 
@@ -68,6 +74,7 @@ void tawcroot_ipc_set_key(uint64_t dev, uint64_t ino)
 {
 	g_key_dev = dev;
 	g_key_ino = ino;
+	g_self_pid = tawc_getpid();
 }
 
 void tawcroot_ipc_get_key(uint64_t *dev, uint64_t *ino)
@@ -231,19 +238,26 @@ static long new_socket(void)
 			0, 0, 0);
 }
 
-/* Fork twice (the middle one with no exit signal, so the guest never
- * sees a SIGCHLD for it) and exec the broker on `lfd` in its own
- * session. 0, or -ENOSYS when the broker can't be started: the middle
- * child learns whether the exec happened from a CLOEXEC pipe and
- * reports it as its exit status. */
-static long spawn_broker(int lfd)
+/* Start a broker serving `sa`: fork twice (the middle child with no
+ * exit signal, so the guest never sees a SIGCHLD for it); the middle
+ * one binds and listens, so the guest process never holds the
+ * listener, then execs the broker on it in a session of its own and
+ * reports through a CLOEXEC pipe whether the exec happened. 0 (serving,
+ * by us or by a racing spawner), or -ENOSYS: no broker can run. */
+static long spawn_broker(const struct c_sun *sa, long sl)
 {
 	long pid = TAWC_RAW(TAWC_SYS_clone, 0, 0, 0, 0, 0, 0);
 	if (pid < 0) return TAWC_ENOSYS;
 	if (pid == 0) {
 		(void)tawc_setsid();
+		long lfd = new_socket();
+		if (lfd < 0) tawc_exit_group(1);
+		long r = TAWC_RAW(TAWC_SYS_bind, lfd, (long)sa, sl, 0, 0, 0);
+		if (r == TAWC_EADDRINUSE) tawc_exit_group(0);
+		if (r == 0) r = TAWC_RAW(TAWC_SYS_listen, lfd, 128, 0, 0, 0, 0);
 		int p[2];
-		if (TAWC_RAW(TAWC_SYS_pipe2, (long)p, C_CLOEXEC, 0, 0, 0, 0) < 0)
+		if (r < 0 ||
+		    TAWC_RAW(TAWC_SYS_pipe2, (long)p, C_CLOEXEC, 0, 0, 0, 0) < 0)
 			tawc_exit_group(1);
 		long g = TAWC_RAW(TAWC_SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0,
 				  0);
@@ -251,7 +265,7 @@ static long spawn_broker(int lfd)
 			char fdbuf[16];
 			size_t pos = 0;
 			(void)tawc_str_append_dec(fdbuf, sizeof fdbuf, &pos, lfd);
-			(void)tawc_fcntl(lfd, 2 /* F_SETFD */, 0);
+			(void)tawc_fcntl((int)lfd, 2 /* F_SETFD */, 0);
 			const char *argv[] = { "tawcroot-ipc", "--ipc-broker",
 					       fdbuf, 0 };
 			const char *envp[] = { 0 };
@@ -271,54 +285,45 @@ static long spawn_broker(int lfd)
 }
 
 /* A connected, greeted socket, starting the broker when nobody serves
- * the name. */
+ * the name. Not being able to reach one at all reads as a kernel
+ * without SysV IPC: -ENOSYS. */
 static long open_conn(void)
 {
 	struct c_sun sa;
 	long sl = sock_name(&sa);
-	if (sl < 0) return sl;
+	if (sl < 0) return TAWC_ENOSYS;
 	for (int attempt = 0; attempt < 8; attempt++) {
 		long fd = new_socket();
-		if (fd < 0) return fd;
+		if (fd < 0) return fd == TAWC_EMFILE || fd == TAWC_ENFILE
+				? fd : TAWC_ENOSYS;
+		g_pending[0] = (int)fd;
 		long r = TAWC_RAW(TAWC_SYS_connect, fd, (long)&sa, sl, 0, 0, 0);
 		if (r == TAWC_ECONNREFUSED) {
-			long lfd = new_socket();
-			if (lfd < 0) { tawc_close((int)fd); return lfd; }
-			r = TAWC_RAW(TAWC_SYS_bind, lfd, (long)&sa, sl, 0, 0, 0);
-			if (r == 0) r = TAWC_RAW(TAWC_SYS_listen, lfd, 128, 0, 0,
-						 0, 0);
-			if (r == 0) r = TAWC_RAW(TAWC_SYS_connect, fd, (long)&sa,
-						 sl, 0, 0, 0);
-			if (r == 0) r = spawn_broker((int)lfd);
-			tawc_close((int)lfd);
-			if (r == TAWC_ENOSYS) {
-				tawc_close((int)fd);
-				return r;
-			}
-			if (r == TAWC_EADDRINUSE) {
-				tawc_close((int)fd);
-				continue;
-			}
+			r = spawn_broker(&sa, sl);
+			if (r == 0)
+				r = TAWC_RAW(TAWC_SYS_connect, fd, (long)&sa, sl,
+					     0, 0, 0);
 		}
 		if (r == 0) {
 			struct ipc_rep rep;
 			r = round_trip((int)fd, IPC_OP_HELLO, 0, 0, 0, -1, 0, 0,
 				       &rep, 0);
-			if (r == 0) return fd;
+			if (r == 0) return fd;   /* still pending */
 		}
+		g_pending[0] = -1;
 		tawc_close((int)fd);
 		/* A broker shutting down as we connected: try again. */
 		if (r != TAWC_ECONNRESET && r != TAWC_EPIPE &&
 		    r != TAWC_ECONNREFUSED)
-			return r;
+			return TAWC_ENOSYS;
 	}
-	return TAWC_ECONNREFUSED;
+	return TAWC_ENOSYS;
 }
 
-/* A CLONE_VM child of the connection's owner: not our process. */
+/* A CLONE_VM child of this process: not our process. */
 static int foreign_process(void)
 {
-	return g_conn >= 0 && g_conn_pid != tawc_getpid();
+	return g_self_pid && g_self_pid != tawc_getpid();
 }
 
 /* The process connection, opening it. -errno. Caller holds the lock. */
@@ -328,6 +333,7 @@ static long conn_locked(void)
 	long fd = open_conn();
 	if (fd < 0) return fd;
 	long r = tawcroot_fd_reserve((int)fd);
+	g_pending[0] = -1;
 	if (r < 0) {
 		tawc_close((int)fd);
 		return r;
@@ -343,8 +349,12 @@ static void drop_conn_locked(void)
 	tawcroot_fd_forget_reserved(g_conn);
 	tawc_close(g_conn);
 	g_conn = -1;
+	static const uint64_t one = 1;
 	for (int i = 0; i < N_WAKE; i++) {
 		if (!g_wake[i].used) continue;
+		/* Wake a thread polling it: it retries and sees the broker
+		 * gone instead of waiting forever. */
+		(void)tawc_write(g_wake[i].efd, &one, sizeof one);
 		tawcroot_fd_forget_reserved(g_wake[i].efd);
 		tawc_close(g_wake[i].efd);
 		g_wake[i].used = 0;
@@ -363,8 +373,9 @@ long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
 		if (fd < 0) return fd;
 		long r = round_trip((int)fd, op, a, data, len, -1, out, out_cap,
 				    rep, out_fd);
+		g_pending[0] = -1;
 		tawc_close((int)fd);
-		return r < 0 ? r : rep->rv;
+		return r < 0 ? TAWC_EIDRM : rep->rv;
 	}
 	lock();
 	long fd = conn_locked();
@@ -417,12 +428,14 @@ int tawcroot_ipc_wake_slot(void)
 	long fd = freei < 0 ? -1 : conn_locked();
 	long efd = fd < 0 ? -1 : TAWC_RAW(TAWC_SYS_eventfd2, 0,
 					  C_CLOEXEC | C_NONBLOCK, 0, 0, 0, 0);
+	if (efd >= 0) g_pending[1] = (int)efd;
 	if (efd >= 0) {
 		struct ipc_rep rep;
 		long r = round_trip((int)fd, IPC_OP_WAKE_REGISTER, 0, 0, 0,
 				    (int)efd, 0, 0, &rep, 0);
 		long rv = r < 0 ? r : rep.rv;
 		long res = rv >= 0 ? tawcroot_fd_reserve((int)efd) : -1;
+		g_pending[1] = -1;
 		if (rv >= 0 && res >= 0) {
 			g_wake[freei].used = 1;
 			g_wake[freei].tid = tid;
@@ -438,10 +451,15 @@ int tawcroot_ipc_wake_slot(void)
 	return slot;
 }
 
+/* The calling thread's wake fd for `slot`, or -1 (slot gone, or no
+ * longer this thread's: a stale number must not be read). */
 static int wake_fd(int slot)
 {
+	if (slot < 0) return -1;
+	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
 	for (int i = 0; i < N_WAKE; i++)
-		if (g_wake[i].used && g_wake[i].slot == slot)
+		if (g_wake[i].used && g_wake[i].slot == slot &&
+		    g_wake[i].tid == tid)
 			return g_wake[i].efd;
 	return -1;
 }
@@ -452,9 +470,13 @@ struct wait_scratch {
 	struct { int32_t fd; int16_t events, revents; } pfd;
 	struct { long sec, nsec; } ts;
 	uint64_t deadline;
-	int32_t efd;
+	int32_t slot;
 	int32_t pad;
 };
+
+/* Without a wake slot (more threads waiting than slots, a CLONE_VM
+ * child) a wait polls: it sleeps this long and retries. */
+#define POLL_NS 10000000ULL
 
 static uint64_t mono_ns(void)
 {
@@ -469,7 +491,6 @@ long tawcroot_ipc_wait(void *ucv, int slot, int retry_post,
 {
 	ucontext_t *uc = ucv;
 	int efd = wake_fd(slot);
-	if (efd < 0) return TAWC_EAGAIN;
 	struct tawc_handoff h;
 	if (tawcroot_handoff_begin(&h) < 0) return TAWC_EAGAIN;
 	struct wait_scratch *sc = h.scratch;
@@ -477,16 +498,21 @@ long tawcroot_ipc_wait(void *ucv, int slot, int retry_post,
 	sc->pfd.fd = efd;
 	sc->pfd.events = C_POLLIN;
 	sc->deadline = deadline_ns;
-	sc->efd = efd;
+	sc->slot = efd >= 0 ? slot : -1;
 	long tsp = 0;
+	uint64_t left = ~0ULL;
 	if (deadline_ns) {
 		uint64_t now = mono_ns();
-		uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
+		left = deadline_ns > now ? deadline_ns - now : 0;
+	}
+	if (efd < 0 && left > POLL_NS) left = POLL_NS;
+	if (left != ~0ULL) {
 		sc->ts.sec = (long)(left / 1000000000ULL);
 		sc->ts.nsec = (long)(left % 1000000000ULL);
 		tsp = (long)(uintptr_t)&sc->ts;
 	}
-	const long a[6] = { (long)(uintptr_t)&sc->pfd, 1, tsp, 0, 8, 0 };
+	const long a[6] = { efd >= 0 ? (long)(uintptr_t)&sc->pfd : 0,
+			    efd >= 0, tsp, 0, 8, 0 };
 	return tawcroot_handoff_commit(uc, &h, TAWC_SYS_ppoll, a, retry_post,
 				       sizeof *sc);
 }
@@ -499,9 +525,10 @@ int tawcroot_ipc_wait_expired(const void *scratch, size_t len,
 	if (len < sizeof sc) return 0;
 	__builtin_memcpy(&sc, scratch, sizeof sc);
 	/* Drain the wakeup that ended the wait, if any. */
-	if (sc.efd >= 0 && tawcroot_fd_is_reserved(sc.efd)) {
+	int efd = wake_fd(sc.slot);
+	if (efd >= 0) {
 		uint64_t v;
-		(void)tawc_read(sc.efd, &v, sizeof v);
+		(void)tawc_read(efd, &v, sizeof v);
 	}
 	*deadline_ns = sc.deadline;
 	return sc.deadline && mono_ns() >= sc.deadline;
@@ -509,15 +536,27 @@ int tawcroot_ipc_wait_expired(const void *scratch, size_t len,
 
 /* ---------- fork and exec ---------- */
 
-void tawcroot_ipc_after_fork(void)
+void tawcroot_ipc_after_fork(int shared_files)
 {
 	/* Every fork comes here: write only what changes (each first
 	 * write is a copy-on-write fault). */
 	if (g_lock) g_lock = 0;
+	g_self_pid = tawc_getpid();
 	/* The parent's connection and wake fds: closing our copies keeps
 	 * the parent's process alive in the broker only as long as the
-	 * parent itself. */
-	drop_conn_locked();
+	 * parent itself. With CLONE_FILES they are the parent's own:
+	 * forget them instead. */
+	for (int i = 0; i < 2; i++) {
+		if (g_pending[i] < 0) continue;
+		if (!shared_files) tawc_close(g_pending[i]);
+		g_pending[i] = -1;
+	}
+	if (shared_files) {
+		g_conn = -1;
+		for (int i = 0; i < N_WAKE; i++) g_wake[i].used = 0;
+	} else {
+		drop_conn_locked();
+	}
 	if (g_conn_pid) g_conn_pid = 0;
 	if (!tawcroot_ipc_shm_attached_ids(0, 0)) return;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
@@ -557,6 +596,7 @@ void tawcroot_ipc_after_exec(int fd)
 	(void)tawc_fcntl(fd, 2, 1 /* FD_CLOEXEC */);
 	g_conn = fd;
 	g_conn_pid = tawc_getpid();
+	g_self_pid = g_conn_pid;
 	struct ipc_rep rep;
 	(void)tawcroot_ipc_call(IPC_OP_EXEC, 0, 0, 0, 0, 0, &rep, 0);
 }

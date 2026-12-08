@@ -55,6 +55,7 @@
 #define TAWC_EIDRM         (-43)
 #define TAWC_ECONNRESET    (-104)
 #define TAWC_EFBIG         (-27)
+#define TAWC_ENFILE        (-23)
 
 /* Compile-time guard against the previous positive-valued convention
  * silently coming back. If a future edit defines `TAWC_EINVAL` as `22`,

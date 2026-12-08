@@ -24,13 +24,18 @@ Tests: integration `test_sysv_*`, plus the hosted lockstep and
   `-r /`) never share a broker. Guest `bind`/`connect`/`sendto` to the
   prefix get `EADDRINUSE`/`ECONNREFUSED`; the broker also drops peers
   whose `SO_PEERCRED` uid isn't its own.
-- **Start:** the first client binds the name, listens, connects (the
-  connection queues in the backlog), then spawns the broker on the
-  listening fd: clone with no exit signal (the guest never sees a
-  `SIGCHLD`), `setsid`, clone again, exec `tawcroot_self_host_path`.
-  A close-on-exec pipe reports a failed exec, and the guest then gets
-  `-ENOSYS` like on a kernel without SysV. Two first clients race on the
-  bind; the loser connects to the winner.
+- **Start:** a client whose connect is refused forks a middle child
+  (no exit signal, so the guest never sees a `SIGCHLD`), which binds
+  the name, listens, forks again and execs `tawcroot_self_host_path` on
+  the listener in a session of its own; a close-on-exec pipe tells it
+  whether the exec happened, and its exit status tells the client,
+  which then connects. The guest process never holds the listener (a
+  concurrent fork child would keep the name bound with nobody
+  accepting). A failed start, and any failure to reach a broker, reads
+  as a kernel without SysV: `-ENOSYS`. Two first clients race on the
+  bind; the loser's middle child exits and it connects to the winner.
+  The broker gives its first client a few seconds to connect before it
+  can idle out.
 - **Fds:** the broker points 0/1/2 at `/dev/null` and closes every
   other fd it inherited, keeping only the listener. Holding its
   spawner's pipes hung `$(...)` around `faked` and the adb shell that
@@ -66,8 +71,14 @@ leave its connection to a child:
   `execveat`), so `SEM_UNDO` survives exec as on Linux; the new image's
   `IPC_OP_EXEC` drops the old image's wake fds and shm attaches.
 - **CLONE_VM children** (vfork, posix_spawn) share our memory but not
-  our process: each call opens a connection of its own, and a call
-  that would block returns `-EINTR`.
+  our process (told apart by a pid recorded at init, fork and exec):
+  each call opens a connection of its own, so to the broker each call
+  is a process that exits right after (its `SEM_UNDO` applies at once),
+  and its waits poll.
+- **CLONE_FILES forks** share the parent's fd table: the child forgets
+  the connection instead of closing it.
+- Fds a fork child can't know about yet (a connection being set up, a
+  new wake eventfd) are recorded while pending and closed in the child.
 
 **Waits.** Each thread that waits has a wake eventfd (reserved fd),
 registered once (`WAKE_REGISTER`, `SCM_RIGHTS`) into one of 32 slots
@@ -76,6 +87,8 @@ is full. A blocking op the broker can't complete registers that slot
 with the object and replies `IPC_WOULD_BLOCK`; any change to the object
 writes every registered eventfd and drops the registrations. The client
 then waits with a handoff (`ppoll` on the eventfd in guest context,
+or, with no wake slot — more than 32 waiting threads, a CLONE_VM child
+— a 10 ms `ppoll` sleep and retry;
 sigsys-handler.md §"Blocking calls"), whose post phase drains the
 eventfd and retries with `a[5] = 1`, so an object removed meanwhile
 reads `-EIDRM`. The broker only ever notifies a waiter, never commits
@@ -84,7 +97,10 @@ thread exit) loses nothing. `ppoll`'s restart behaviour is exactly
 `msgrcv`/`semop`'s: `-EINTR` after a handler ran, restarted otherwise.
 `semtimedop` keeps a `CLOCK_MONOTONIC` deadline across retries and
 reports `EAGAIN` once it has passed. Wakeups go to every waiter on the
-object (no FIFO handoff to the oldest).
+object (no FIFO handoff to the oldest). The broker accepts only
+eventfds as wake fds and writes them non-blocking; if it dies, the
+client writes every wake fd before closing it, so waiters retry and see
+`-EIDRM`.
 
 ## Objects
 
@@ -131,6 +147,11 @@ Also listed in status.md:
 - No FIFO fairness between waiters; `semop` sleepers all retry.
 - `pthread_cancel` of a thread blocked in a SysV wait acts when the
   wait returns (handoff divergence).
+- `msgsnd`/`semop` re-read the guest's buffer on each retry (Linux
+  copies it once).
+- A fork child registers its inherited shm attaches right after the
+  fork; a parent that exits first and held the last attach of an
+  `IPC_RMID`'d segment destroys it under the child.
 - `/proc/sysvipc` can be opened but not listed (no directory shadow);
   its tables are cut at the reply size (~500 rows).
 - POSIX `/dev/shm` names are still per process

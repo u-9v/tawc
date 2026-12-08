@@ -49,12 +49,18 @@ enum { S_FREE, S_FILLING, S_LIVE };
 
 /* What claims and fork children scan, kept compact: the bulky part of a
  * slot (g_data) is only touched for the slots in use. */
+/* `sg` is the generation (high word) and state (low word), changed
+ * only together by CAS: a slot freed and reclaimed never shows a new
+ * owner the old generation. */
 struct slot {
-	uint32_t state;
-	uint32_t gen;
+	uint64_t sg;
 	int32_t  tgid, tid;
 	uint64_t seq;
 };
+
+#define SG(gen, st) ((uint64_t)(gen) << 32 | (uint32_t)(st))
+#define SG_STATE(v) ((uint32_t)(v))
+#define SG_GEN(v)   ((uint32_t)((v) >> 32))
 
 struct slot_data {
 	uint32_t post;
@@ -78,12 +84,15 @@ void tawcroot_handoff_register_post(int id, tawcroot_handoff_post_fn fn)
 
 static void slot_free(int i, uint32_t gen, uint32_t from)
 {
-	struct slot *s = &g_slots[i];
-	uint32_t st = from;
-	if (__atomic_load_n(&s->gen, __ATOMIC_ACQUIRE) != gen) return;
-	if (__atomic_compare_exchange_n(&s->state, &st, S_FREE, 0,
-					__ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-		__atomic_store_n(&s->gen, gen + 1, __ATOMIC_RELEASE);
+	uint64_t want = SG(gen, from);
+	(void)__atomic_compare_exchange_n(&g_slots[i].sg, &want,
+					  SG(gen + 1, S_FREE), 0,
+					  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static uint64_t slot_sg(int i)
+{
+	return __atomic_load_n(&g_slots[i].sg, __ATOMIC_ACQUIRE);
 }
 
 static int slot_claim(void)
@@ -93,23 +102,27 @@ static int slot_claim(void)
 	/* This thread's oldest, past the cap. Only this thread claims
 	 * for itself, so its count can't grow under us. */
 	int mine = 0, oldest = -1;
+	uint32_t oldest_gen = 0;
 	for (int i = 0; i < N_SLOTS; i++) {
 		struct slot *s = &g_slots[i];
-		if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_LIVE ||
-		    s->tid != tid || s->tgid != tgid)
+		uint64_t v = slot_sg(i);
+		if (SG_STATE(v) != S_LIVE || s->tid != tid || s->tgid != tgid)
 			continue;
 		mine++;
-		if (oldest < 0 || s->seq < g_slots[oldest].seq) oldest = i;
+		if (oldest < 0 || s->seq < g_slots[oldest].seq) {
+			oldest = i;
+			oldest_gen = SG_GEN(v);
+		}
 	}
-	if (mine >= PER_THREAD)
-		slot_free(oldest, g_slots[oldest].gen, S_LIVE);
+	if (mine >= PER_THREAD) slot_free(oldest, oldest_gen, S_LIVE);
 	for (int round = 0; round < 2; round++) {
 		for (int i = 0; i < N_SLOTS; i++) {
-			uint32_t st = S_FREE;
-			if (!__atomic_compare_exchange_n(&g_slots[i].state, &st,
-							 S_FILLING, 0,
-							 __ATOMIC_ACQ_REL,
-							 __ATOMIC_RELAXED))
+			uint64_t v = slot_sg(i);
+			if (SG_STATE(v) != S_FREE ||
+			    !__atomic_compare_exchange_n(
+				    &g_slots[i].sg, &v,
+				    SG(SG_GEN(v), S_FILLING), 0,
+				    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 				continue;
 			struct slot *s = &g_slots[i];
 			s->tid = tid;
@@ -121,13 +134,11 @@ static int slot_claim(void)
 		/* Full: reclaim the slots of threads that have exited. */
 		for (int i = 0; i < N_SLOTS; i++) {
 			struct slot *s = &g_slots[i];
-			if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) !=
-			    S_LIVE)
-				continue;
-			uint32_t gen = s->gen;
+			uint64_t v = slot_sg(i);
+			if (SG_STATE(v) != S_LIVE) continue;
 			if (TAWC_RAW(TAWC_SYS_tgkill, s->tgid, s->tid, 0, 0, 0,
 				     0) == TAWC_ESRCH)
-				slot_free(i, gen, S_LIVE);
+				slot_free(i, SG_GEN(v), S_LIVE);
 		}
 	}
 	return -1;
@@ -147,7 +158,8 @@ long tawcroot_handoff_begin(struct tawc_handoff *h)
 
 void tawcroot_handoff_cancel(struct tawc_handoff *h)
 {
-	if (h->idx >= 0) slot_free(h->idx, g_slots[h->idx].gen, S_FILLING);
+	if (h->idx >= 0)
+		slot_free(h->idx, SG_GEN(slot_sg(h->idx)), S_FILLING);
 	h->idx = -1;
 }
 
@@ -165,9 +177,12 @@ long tawcroot_handoff_commit(ucontext_t *uc, struct tawc_handoff *h, long nr,
 	d->post = (uint32_t)post;
 	d->len = (uint32_t)len;
 	tawcroot_arch_frame_save(uc, d->frame);
-	uint64_t token = TOKEN_MAGIC << 48 | (uint64_t)s->gen << 16 |
+	/* Only the claimer touches a FILLING slot: its generation is
+	 * stable until the slot is freed again. */
+	uint32_t gen = SG_GEN(slot_sg(h->idx));
+	uint64_t token = TOKEN_MAGIC << 48 | (uint64_t)(gen & 0xffffffffu) << 16 |
 			 (uint64_t)h->idx;
-	__atomic_store_n(&s->state, S_LIVE, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->sg, SG(gen, S_LIVE), __ATOMIC_RELEASE);
 
 	tawcroot_arch_set_nr(uc, nr);
 	for (int i = 0; i < 6; i++) tawcroot_arch_set_arg(uc, i, args[i]);
@@ -194,12 +209,11 @@ int tawcroot_handoff_finish(ucontext_t *uc)
 {
 	uint64_t token = tawcroot_arch_handoff_reg(uc);
 	int i = (int)(token & 0xffff);
-	uint32_t gen = (uint32_t)(token >> 16);
+	uint32_t gen = (uint32_t)(token >> 16);   /* low 32 bits of gen */
 	if (token >> 48 != TOKEN_MAGIC || i >= N_SLOTS) return 0;
-	struct slot *s = &g_slots[i];
-	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_LIVE ||
-	    __atomic_load_n(&s->gen, __ATOMIC_ACQUIRE) != gen)
-		return 0;
+	uint64_t v = slot_sg(i);
+	if (SG_STATE(v) != S_LIVE || SG_GEN(v) != gen) return 0;
+	gen = SG_GEN(v);
 	struct slot_data *d = &g_data[i];
 	long rv = tawcroot_arch_handoff_result(uc);
 	tawcroot_arch_frame_restore(uc, d->frame);
@@ -224,14 +238,14 @@ void tawcroot_handoff_fork_child(int parent_tid)
 	int tgid = (int)tawc_getpid();
 	for (int i = 0; i < N_SLOTS; i++) {
 		struct slot *s = &g_slots[i];
-		if (s->state != S_LIVE && s->state != S_FILLING) continue;
-		if (s->tid == parent_tid && s->state == S_LIVE) {
+		uint64_t v = s->sg;
+		if (SG_STATE(v) == S_FREE) continue;
+		if (s->tid == parent_tid && SG_STATE(v) == S_LIVE) {
 			s->tid = tid;
 			s->tgid = tgid;
 			continue;
 		}
-		s->state = S_FREE;
-		s->gen++;
+		s->sg = SG(SG_GEN(v) + 1, S_FREE);
 	}
 }
 

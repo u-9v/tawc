@@ -40,6 +40,7 @@ static long maybe_wait(ucontext_t *uc, long rv, int slot, int post,
 		       uint64_t deadline)
 {
 	if (rv == IPC_WOULD_BLOCK) {
+		/* No handoff slot at all: a wait may return early. */
 		long w = tawcroot_ipc_wait(uc, slot, post, deadline);
 		return w == TAWC_EAGAIN ? TAWC_EINTR : w;
 	}
@@ -60,7 +61,7 @@ static int wait_interrupted(long rv, void *scratch, size_t len)
 static long handle_msgget(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	const int64_t a[6] = { args->a, args->b, 0, 0, 0, 0 };
+	const int64_t a[6] = { (int)args->a, (int)args->b, 0, 0, 0, 0 };
 	struct ipc_rep rep;
 	return tawcroot_ipc_call(IPC_OP_MSGGET, a, 0, 0, 0, 0, &rep, 0);
 }
@@ -68,7 +69,7 @@ static long handle_msgget(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long do_msgsnd(ucontext_t *uc, const tawcroot_syscall_args *x,
 		      int retry)
 {
-	long id = x->a, sz = x->c, flg = x->d;
+	long id = (int)x->a, sz = x->c, flg = (int)x->d;
 	/* The kernel's order: read mtype, check sizes and mtype, then
 	 * the body. */
 	long mtype;
@@ -89,8 +90,6 @@ static long do_msgsnd(ucontext_t *uc, const tawcroot_syscall_args *x,
 	struct ipc_rep rep;
 	long rv = tawcroot_ipc_call(IPC_OP_MSGSND, a, buf,
 				    sizeof(long) + (size_t)sz, 0, 0, &rep, 0);
-	if (rv == TAWC_EAGAIN && slot == IPC_NO_WAKE && !(flg & IPC_NOWAIT))
-		return TAWC_EINTR;
 	return maybe_wait(uc, rv, slot, TAWC_HANDOFF_POST_MSGSND, 0);
 }
 
@@ -110,7 +109,7 @@ static long handle_msgsnd(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long do_msgrcv(ucontext_t *uc, const tawcroot_syscall_args *x,
 		      int retry)
 {
-	long id = x->a, sz = x->c, type = x->d, flg = x->e;
+	long id = (int)x->a, sz = x->c, type = x->d, flg = (int)x->e;
 	if (sz < 0 || id < 0) return TAWC_EINVAL;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *buf = scratch->buf[0];
@@ -127,8 +126,6 @@ static long do_msgrcv(ucontext_t *uc, const tawcroot_syscall_args *x,
 			return TAWC_EFAULT;
 		return rv;
 	}
-	if (rv == TAWC_EAGAIN && slot == IPC_NO_WAKE && !(flg & IPC_NOWAIT))
-		return TAWC_EINTR;
 	return maybe_wait(uc, rv, slot, TAWC_HANDOFF_POST_MSGRCV, 0);
 }
 
@@ -148,7 +145,7 @@ static long handle_msgrcv(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long handle_msgctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long cmd = args->b;
+	long cmd = (int)args->b;
 	void *gbuf = (void *)(uintptr_t)args->c;
 	struct msqid64_ds ds;
 	const void *in = 0;
@@ -168,7 +165,7 @@ static long handle_msgctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 		break;
 	}
 	union { struct msqid64_ds ds; struct msginfo mi; } out;
-	const int64_t a[6] = { args->a, cmd, 0, 0, 0, 0 };
+	const int64_t a[6] = { (int)args->a, cmd, 0, 0, 0, 0 };
 	struct ipc_rep rep;
 	long rv = tawcroot_ipc_call(IPC_OP_MSGCTL, a, in, in_len, &out,
 				    sizeof out, &rep, 0);
@@ -194,7 +191,8 @@ static uint64_t mono_ns(void)
 static long handle_semget(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	const int64_t a[6] = { args->a, args->b, args->c, 0, 0, 0 };
+	const int64_t a[6] = { (int)args->a, (int)args->b, (int)args->c, 0, 0,
+			       0 };
 	struct ipc_rep rep;
 	return tawcroot_ipc_call(IPC_OP_SEMGET, a, 0, 0, 0, 0, &rep, 0);
 }
@@ -204,7 +202,7 @@ static long handle_semget(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long do_semop(ucontext_t *uc, const tawcroot_syscall_args *x,
 		     int retry, uint64_t deadline, int expired)
 {
-	long id = x->a, nsops = x->c;
+	long id = (int)x->a, nsops = (long)(unsigned long)x->c;
 	if (nsops < 1 || id < 0) return TAWC_EINVAL;
 	if (nsops > IPC_SEMOPM) return TAWC_E2BIG;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
@@ -227,12 +225,8 @@ static long do_semop(ucontext_t *uc, const tawcroot_syscall_args *x,
 	const int64_t a[6] = { id, nsops, slot, 0, 0, retry };
 	struct ipc_rep rep;
 	long rv = tawcroot_ipc_call(IPC_OP_SEMOP, a, sops, len, 0, 0, &rep, 0);
-	if (rv == TAWC_EAGAIN && slot == IPC_NO_WAKE && !expired) {
-		/* No wake slot: does any op not carry IPC_NOWAIT? Then the
-		 * EAGAIN is ours, not the guest's: an early return. */
-		for (long i = 0; i < nsops; i++)
-			if (!(sops[i].flg & IPC_NOWAIT)) return TAWC_EINTR;
-	}
+	/* The timeout has passed and the ops still can't complete. */
+	if (expired && rv == IPC_WOULD_BLOCK) return TAWC_EAGAIN;
 	return maybe_wait(uc, rv, slot, TAWC_HANDOFF_POST_SEMOP, deadline);
 }
 
@@ -265,20 +259,19 @@ static void arr_put(struct tawcroot_path_scratch *sc, void *p, size_t n)
 	if (p && p != (void *)sc->buf) tawc_munmap(p, n);
 }
 
+/* For the array size only: the broker checks SETALL/GETALL's own
+ * permission. */
 static long sem_nsems(long id)
 {
-	struct semid64_ds ds;
-	const int64_t a[6] = { id, 0, IPC_STAT, 0, 0, 0 };
+	const int64_t a[6] = { id, 0, 0, 0, 0, 0 };
 	struct ipc_rep rep;
-	long rv = tawcroot_ipc_call(IPC_OP_SEMCTL, a, 0, 0, &ds, sizeof ds,
-				    &rep, 0);
-	return rv < 0 ? rv : (long)ds.sem_nsems;
+	return tawcroot_ipc_call(IPC_OP_SEM_NSEMS, a, 0, 0, 0, 0, &rep, 0);
 }
 
 static long handle_semctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long id = args->a, num = args->b, cmd = args->c;
+	long id = (int)args->a, num = (int)args->b, cmd = (int)args->c;
 	long arg = args->d;
 	void *gp = (void *)(uintptr_t)arg;
 	struct ipc_rep rep;
@@ -377,10 +370,17 @@ void tawcroot_ipc_shm_forget_all(void)
 	for (int i = 0; i < N_ATTACH; i++) g_att[i].addr = 0;
 }
 
+/* A fork child: a parent thread may have held the table's lock. */
+static void shm_after_fork(void)
+{
+	if (g_att_lock) g_att_lock = 0;
+}
+
 static long handle_shmget(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	const int64_t a[6] = { args->a, args->b, args->c, 0, 0, 0 };
+	const int64_t a[6] = { (int)args->a, (long)(size_t)args->b,
+			       (int)args->c, 0, 0, 0 };
 	struct ipc_rep rep;
 	return tawcroot_ipc_call(IPC_OP_SHMGET, a, 0, 0, 0, 0, &rep, 0);
 }
@@ -400,7 +400,7 @@ static void shm_undo_attach(long id)
 static long handle_shmat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long id = args->a, flags = args->c;
+	long id = (int)args->a, flags = (int)args->c;
 	uintptr_t addr = (uintptr_t)args->b;
 	uintptr_t lba = tawcroot_host_page_size();
 	if (addr) {
@@ -477,9 +477,9 @@ static long handle_shmdt(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long handle_shmctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long cmd = args->b;
+	long cmd = (int)args->b;
 	void *gp = (void *)(uintptr_t)args->c;
-	const int64_t a[6] = { args->a, cmd, 0, 0, 0, 0 };
+	const int64_t a[6] = { (int)args->a, cmd, 0, 0, 0, 0 };
 	struct ipc_rep rep;
 	switch (cmd) {
 	case IPC_STAT: case SHM_STAT: case SHM_STAT_ANY:
@@ -518,11 +518,14 @@ static long handle_shmctl(const tawcroot_syscall_args *args, ucontext_t *uc)
  * stack of its own, or CLONE_VFORK (the parent waits for the child's
  * exec), is a handoff: the child resumes on its stack, the parent's
  * wait answers signals. */
-static void child_reset(int parent_tid)
+#define CLONE_FILES_ 0x400
+
+static void child_reset(int parent_tid, long flags)
 {
 	tawcroot_handoff_fork_child(parent_tid);
 	tawcroot_socket_after_fork();
-	tawcroot_ipc_after_fork();
+	shm_after_fork();
+	tawcroot_ipc_after_fork(!!(flags & CLONE_FILES_));
 }
 
 static long clone_post(ucontext_t *uc, long rv,
@@ -532,7 +535,8 @@ static long clone_post(ucontext_t *uc, long rv,
 	(void)scratch;
 	(void)len;
 	if (rv != 0) return rv;
-	child_reset(tawcroot_handoff_finishing_tid());
+	child_reset(tawcroot_handoff_finishing_tid(),
+		    orig->nr == TAWC_SYS_clone ? orig->a : 0);
 	if (orig->nr == TAWC_SYS_clone && orig->b)
 		tawcroot_arch_set_sp(uc, (uintptr_t)orig->b);
 	return 0;
@@ -550,7 +554,7 @@ static long clone_handoff(ucontext_t *uc, const long a[6])
 	}
 	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
 	long rv = TAWC_RAW(TAWC_SYS_clone, a[0], a[1], a[2], a[3], a[4], a[5]);
-	if (rv == 0) child_reset(tid);
+	if (rv == 0) child_reset(tid, a[0]);
 	return rv;
 }
 

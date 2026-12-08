@@ -193,6 +193,7 @@ static int g_nconns;
 static int g_conn_hi;      /* slots below this may be in use */
 static long g_nobjects;
 static int g_epfd, g_listen = -1;
+static int g_served;       /* a client has connected */
 
 static struct proc *proc_find(int tgid, int create)
 {
@@ -227,12 +228,13 @@ static void wake_all(int kind, int idx)
 	}
 }
 
+/* Register the waiter's slot; without one the client polls. */
 static long wait_on(struct conn *c, long slot, int kind, int idx)
 {
-	if (slot < 0 || slot >= WAKE_SLOTS || c->w[slot].efd < 0)
-		return TAWC_EAGAIN;
-	c->w[slot].kind = kind;
-	c->w[slot].idx = idx;
+	if (slot >= 0 && slot < WAKE_SLOTS && c->w[slot].efd >= 0) {
+		c->w[slot].kind = kind;
+		c->w[slot].idx = idx;
+	}
 	return IPC_WOULD_BLOCK;
 }
 
@@ -735,6 +737,10 @@ static long semop_(struct conn *c, const struct caller *cl,
 		if (sops[i].flg & SEM_UNDO_) {
 			struct undo *u = undo_find(p, (int)ix, sops[i].num, 0);
 			long adj = (u ? u->adj : 0) - sops[i].op;
+			for (long j = 0; j < i; j++)
+				if (sops[j].num == sops[i].num &&
+				    (sops[j].flg & SEM_UNDO_))
+					adj -= sops[j].op;
 			if (adj < -IPC_SEMAEM - 1 || adj > IPC_SEMAEM)
 				return TAWC_ERANGE;
 		}
@@ -1276,6 +1282,21 @@ static void proc_exit(struct proc *p)
 	p->used = 0;
 }
 
+static int is_eventfd(int fd)
+{
+	char path[32], link[24];
+	size_t pos = 0;
+	if (tawc_str_append(path, sizeof path, &pos, "/proc/self/fd/") ||
+	    tawc_str_append_dec(path, sizeof path, &pos, fd))
+		return 0;
+	long n = tawc_readlinkat(-100, path, link, sizeof link);
+	static const char want[] = "anon_inode:[eventfd]";
+	if (n != (long)sizeof want - 1) return 0;
+	for (long i = 0; i < n; i++)
+		if (link[i] != want[i]) return 0;
+	return 1;
+}
+
 /* ---------- requests ---------- */
 
 static char *g_in, *g_out;   /* [IPC_MAX_PAYLOAD + header] */
@@ -1291,7 +1312,12 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 	case IPC_OP_HELLO:
 		return 0;
 	case IPC_OP_WAKE_REGISTER: {
-		if (in_fd < 0) return TAWC_EINVAL;
+		/* Only an eventfd, never blocking us when written. */
+		if (in_fd < 0 || !is_eventfd(in_fd)) return TAWC_EINVAL;
+		long fl = tawc_fcntl(in_fd, 3 /* F_GETFL */, 0);
+		if (fl < 0 ||
+		    tawc_fcntl(in_fd, 4 /* F_SETFL */, fl | B_NONBLOCK) < 0)
+			return TAWC_EINVAL;
 		for (int s = 0; s < WAKE_SLOTS; s++) {
 			if (c->w[s].efd >= 0) continue;
 			c->w[s].efd = in_fd;
@@ -1334,6 +1360,10 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 		return semop_(c, &cl, rq, data);
 	case IPC_OP_SEMCTL:
 		return semctl_(&cl, rq, data, out, out_len);
+	case IPC_OP_SEM_NSEMS: {
+		long ix = LOOKUP(g_sem, rq->a[0], 0);
+		return ix < 0 ? ix : g_sem[ix].nsems;
+	}
 	case IPC_OP_SHMGET:
 		return shmget(&cl, rq->a[0], rq->a[1], rq->a[2]);
 	case IPC_OP_SHMAT: {
@@ -1370,8 +1400,7 @@ struct b_msghdr {
 struct b_cmsg {
 	size_t len;
 	int level, type;
-	int fd;
-	int pad;
+	int fd[2];   /* CMSG_SPACE(2 ints) == CMSG_SPACE(1 int) */
 };
 
 static void conn_close(struct conn *c)
@@ -1396,9 +1425,12 @@ static void conn_serve(struct conn *c)
 			  MSG_DONTWAIT_ | MSG_CMSG_CLOEXEC_, 0, 0, 0);
 	if (n == TAWC_EAGAIN || n == TAWC_EINTR) return;
 	int in_fd = -1;
-	if (n > 0 && mh.controllen >= sizeof cm && cm.level == SOL_SOCKET_ &&
-	    cm.type == SCM_RIGHTS_)
-		in_fd = cm.fd;
+	if (n > 0 && mh.controllen >= 16 + sizeof(int) &&
+	    cm.level == SOL_SOCKET_ && cm.type == SCM_RIGHTS_) {
+		in_fd = cm.fd[0];
+		/* One fd per request; close any second one. */
+		if (cm.len >= 16 + 2 * sizeof(int)) tawc_close(cm.fd[1]);
+	}
 	if (n < (long)sizeof(struct ipc_req)) {
 		if (in_fd >= 0) tawc_close(in_fd);
 		conn_close(c);
@@ -1424,7 +1456,7 @@ static void conn_serve(struct conn *c)
 	rp->data_len = (uint32_t)out_len;
 	struct b_iov oiov = { g_out, sizeof *rp + out_len };
 	struct b_cmsg ocm = { sizeof(size_t) + 2 * sizeof(int) + sizeof(int),
-			      SOL_SOCKET_, SCM_RIGHTS_, out_fd, 0 };
+			      SOL_SOCKET_, SCM_RIGHTS_, { out_fd, -1 } };
 	struct b_msghdr omh = { 0, 0, 0, &oiov, 1, 0, 0, 0, 0 };
 	if (out_fd >= 0) {
 		omh.control = &ocm;
@@ -1465,9 +1497,25 @@ static void conn_accept(void)
 		p->nconn++;
 		g_nconns++;
 		struct b_epev ev = { EPOLLIN_, (uint64_t)slot };
-		TAWC_RAW(TAWC_SYS_epoll_ctl, g_epfd, 1 /* ADD */, fd, (long)&ev,
-			 0, 0);
+		if (TAWC_RAW(TAWC_SYS_epoll_ctl, g_epfd, 1 /* ADD */, fd,
+			     (long)&ev, 0, 0) < 0) {
+			/* Never served: the client must see it closed. */
+			g_conns[slot].used = 0;
+			g_nconns--;
+			p->nconn--;
+			if (p->nconn == 0) proc_exit(p);
+			tawc_close((int)fd);
+			continue;
+		}
+		g_served = 1;
 	}
+}
+
+static long g_start;
+
+static int startup_over(void)
+{
+	return now_sec() - g_start > 5;
 }
 
 /* Hold none of the spawner's fds: its stdio and pipes would never see
@@ -1513,7 +1561,10 @@ static void drop_inherited_fds(int keep)
 
 void tawcroot_ipc_broker_main(int listen_fd)
 {
+	g_start = now_sec();
 	drop_inherited_fds(listen_fd);
+	/* Pin no directory of the spawner's. */
+	(void)TAWC_RAW(TAWC_SYS_chdir, (long)"/", 0, 0, 0, 0, 0);
 	/* A clean slate: nothing blocked, the terminal's signals ignored
 	 * (setsid'd already, but stray pgrp signals), SIGPIPE ignored. */
 	uint64_t none = 0;
@@ -1545,7 +1596,10 @@ void tawcroot_ipc_broker_main(int listen_fd)
 
 	for (;;) {
 		conn_accept();
-		if (g_nconns == 0 && g_nobjects == 0) {
+		/* The spawner connects once we run (it waits for our
+		 * exec): give it a few seconds before idling out. */
+		if (g_nconns == 0 && g_nobjects == 0 &&
+		    (g_served || startup_over())) {
 			/* Idle: give the name up. A client that connected
 			 * since the last accept sees a reset and, like one
 			 * refused after the close, starts a new broker. */
@@ -1555,7 +1609,7 @@ void tawcroot_ipc_broker_main(int listen_fd)
 		}
 		struct b_epev evs[64];
 		long n = TAWC_RAW(TAWC_SYS_epoll_pwait, g_epfd, (long)evs, 64,
-				  -1, 0, 8);
+				  g_served ? -1 : 500, 0, 8);
 		for (long i = 0; i < n; i++) {
 			if (evs[i].data == 0xffffffffULL) continue;
 			struct conn *c = &g_conns[evs[i].data];
