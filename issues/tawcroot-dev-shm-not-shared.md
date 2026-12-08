@@ -21,3 +21,6 @@ map served over an abstract socket with `SCM_RIGHTS`, or a file-backed
 store under the app data dir (the link store's directory). Either has
 to keep the Android memfd-reopen handling in
 `notes/tawcroot/bootstrap-and-modules.md`.
+
+Plan: [plans/tawcroot-ipc-broker.md](../plans/tawcroot-ipc-broker.md)
+(phase 5) moves the table into the shared IPC broker.

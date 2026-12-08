@@ -185,6 +185,12 @@ only the rung-3 set, where cancellation while blocked is rare.
 `read`, `write`, `recv*`, `wait4`, `futex`, `nanosleep`, `flock` and
 `epoll_pwait` with a NULL mask are untrapped today and stay that way.
 
+Planned consumer: the [IPC broker](tawcroot-ipc-broker.md) parks blocking
+`msgsnd`/`msgrcv`/`semop`/`semtimedop` as rung-3 handoffs that wait on
+its socket, then retry the request in the post phase. The handoff API
+must allow a post phase that issues a non-blocking request and may ask
+to wait again.
+
 ## Decisions stated up front
 
 - **FIFO detection costs one `fstatat` per eligible open.** There is no
