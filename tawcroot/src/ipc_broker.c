@@ -576,15 +576,582 @@ static long msgctl(const struct caller *cl, const struct ipc_req *rq,
 	return TAWC_EINVAL;
 }
 
-/* ---------- semaphores, shm: filled in by the next phases ---------- */
+/* ---------- semaphores ---------- */
+
+struct semval {
+	int32_t val;
+	int32_t pid;
+};
+
+struct semset {
+	int used;
+	struct kperm perm;
+	long otime, ctime;
+	int nsems;
+	struct semval *sems;
+};
+
+static struct semset *g_sem;   /* [IPC_MNI] */
+static uint16_t g_sem_seq;
+static long g_sem_total;
+
+struct ksembuf {
+	uint16_t num;
+	int16_t  op;
+	int16_t  flg;
+};
+#define SEM_UNDO_ 0x1000
+
+static void sem_free(int ix)
+{
+	struct semset *ss = &g_sem[ix];
+	b_free(ss->sems);
+	g_sem_total -= ss->nsems;
+	ss->used = 0;
+	g_nobjects--;
+	wake_all(K_SEM, ix);
+}
+
+static long semget(const struct caller *cl, long key, long nsems, long flags)
+{
+	int k = (int)key;
+	if (nsems < 0 || nsems > IPC_SEMMSL) return TAWC_EINVAL;
+	if (k != IPC_PRIVATE) {
+		for (int i = 0; i < IPC_MNI; i++) {
+			struct semset *ss = &g_sem[i];
+			if (!ss->used || ss->perm.key != k) continue;
+			if ((flags & IPC_CREAT) && (flags & IPC_EXCL))
+				return TAWC_EEXIST;
+			if (!perm_ok(cl, &ss->perm, (int)flags & 0777))
+				return TAWC_EACCES;
+			if (nsems > ss->nsems) return TAWC_EINVAL;
+			return make_id(i, ss->perm.seq);
+		}
+		if (!(flags & IPC_CREAT)) return TAWC_ENOENT;
+	}
+	if (nsems == 0) return TAWC_EINVAL;
+	if (g_sem_total + nsems > IPC_SEMMNS) return TAWC_ENOSPC;
+	for (int i = 0; i < IPC_MNI; i++) {
+		struct semset *ss = &g_sem[i];
+		if (ss->used) continue;
+		bzero_(ss, sizeof *ss);
+		ss->sems = b_alloc(sizeof *ss->sems * (size_t)nsems);
+		bzero_(ss->sems, sizeof *ss->sems * (size_t)nsems);
+		ss->used = 1;
+		ss->nsems = (int)nsems;
+		perm_init(&ss->perm, cl, k, (int)flags);
+		ss->perm.seq = g_sem_seq++;
+		ss->ctime = now_sec();
+		g_sem_total += nsems;
+		g_nobjects++;
+		return make_id(i, ss->perm.seq);
+	}
+	return TAWC_ENOSPC;
+}
+
+/* The SEM_UNDO record of (process, set, sem), created on demand. */
+static struct undo *undo_find(struct proc *p, int ix, int num, int create)
+{
+	for (struct undo *u = p->undos; u; u = u->next)
+		if (u->idx == ix && u->seq == g_sem[ix].perm.seq && u->num == num)
+			return u;
+	if (!create) return 0;
+	struct undo *u = b_alloc(sizeof *u);
+	u->idx = ix;
+	u->seq = g_sem[ix].perm.seq;
+	u->num = num;
+	u->adj = 0;
+	u->next = p->undos;
+	p->undos = u;
+	return u;
+}
+
+/* Drop every process's adjustment for `num` of set `ix` (-1: all). */
+static void undo_clear(int ix, int num)
+{
+	for (int i = 0; i < MAX_PROCS; i++) {
+		if (!g_procs[i].used) continue;
+		for (struct undo *u = g_procs[i].undos; u; u = u->next)
+			if (u->idx == ix && u->seq == g_sem[ix].perm.seq &&
+			    (num < 0 || u->num == num))
+				u->adj = 0;
+	}
+}
+
+static long semop_(struct conn *c, const struct caller *cl,
+		   const struct ipc_req *rq, const char *data)
+{
+	long id = rq->a[0], nsops = rq->a[1], slot = rq->a[2];
+	int retry = (int)rq->a[5];
+	if (nsops < 1 || id < 0) return TAWC_EINVAL;
+	if (nsops > IPC_SEMOPM) return TAWC_E2BIG;
+	if (rq->data_len != (size_t)nsops * sizeof(struct ksembuf))
+		return TAWC_EINVAL;
+	struct ksembuf sops[IPC_SEMOPM];
+	bcopy_(sops, data, rq->data_len);
+	long ix = LOOKUP(g_sem, id, retry);
+	if (ix < 0) return ix;
+	struct semset *ss = &g_sem[ix];
+	int alter = 0, undo = 0;
+	for (long i = 0; i < nsops; i++) {
+		if (sops[i].num >= ss->nsems) return TAWC_EFBIG;
+		if (sops[i].op) alter = 1;
+		if (sops[i].flg & SEM_UNDO_) undo = 1;
+	}
+	if (!perm_ok(cl, &ss->perm, alter ? 0222 : 0444)) return TAWC_EACCES;
+	struct proc *p = undo ? proc_find(cl->tgid, 0) : 0;
+	if (undo && !p) return TAWC_ENOMEM;
+
+	/* All or nothing: try on a copy of the touched values. */
+	int32_t vals[IPC_SEMOPM];
+	for (long i = 0; i < nsops; i++) vals[i] = ss->sems[sops[i].num].val;
+	for (long i = 0; i < nsops; i++) {
+		/* Earlier ops on the same sem in this call count. */
+		int32_t v = ss->sems[sops[i].num].val;
+		for (long j = 0; j < i; j++)
+			if (sops[j].num == sops[i].num) v = vals[j];
+		long nv = (long)v + sops[i].op;
+		int block = (sops[i].op == 0 && v != 0) ||
+			    (sops[i].op < 0 && nv < 0);
+		if (block) {
+			if (sops[i].flg & IPC_NOWAIT) return TAWC_EAGAIN;
+			return wait_on(c, slot, K_SEM, (int)ix);
+		}
+		if (nv > IPC_SEMVMX) return TAWC_ERANGE;
+		if (sops[i].flg & SEM_UNDO_) {
+			struct undo *u = undo_find(p, (int)ix, sops[i].num, 0);
+			long adj = (u ? u->adj : 0) - sops[i].op;
+			if (adj < -IPC_SEMAEM - 1 || adj > IPC_SEMAEM)
+				return TAWC_ERANGE;
+		}
+		vals[i] = (int32_t)nv;
+	}
+	for (long i = 0; i < nsops; i++) {
+		struct semval *sv = &ss->sems[sops[i].num];
+		sv->val = vals[i];
+		sv->pid = cl->tgid;
+		if (sops[i].flg & SEM_UNDO_)
+			undo_find(p, (int)ix, sops[i].num, 1)->adj -= sops[i].op;
+	}
+	ss->otime = now_sec();
+	if (alter) wake_all(K_SEM, (int)ix);
+	return 0;
+}
+
+/* Waiters on set `ix` blocked for sem `num`: by increase (op < 0) or
+ * for zero. A waiter's blocking op is not kept; the broker counts the
+ * registered waiters of the set instead, the closest it can know. */
+static long sem_waiters(int ix)
+{
+	long n = 0;
+	for (int i = 0; i < MAX_CONNS; i++) {
+		if (!g_conns[i].used) continue;
+		for (int s = 0; s < WAKE_SLOTS; s++)
+			n += g_conns[i].w[s].kind == K_SEM &&
+			     g_conns[i].w[s].idx == ix;
+	}
+	return n;
+}
+
+static long semctl_(const struct caller *cl, const struct ipc_req *rq,
+		    const char *data, char *out, size_t *out_len)
+{
+	long id = rq->a[0], num = rq->a[1], cmd = rq->a[2] & ~IPC_64_;
+	long val = rq->a[3];
+	if (cmd == IPC_INFO || cmd == SEM_INFO) {
+		struct seminfo si;
+		bzero_(&si, sizeof si);
+		si.semmni = IPC_MNI;
+		si.semmns = IPC_SEMMNS;
+		si.semmsl = IPC_SEMMSL;
+		si.semopm = IPC_SEMOPM;
+		si.semvmx = IPC_SEMVMX;
+		si.semmnu = IPC_SEMMNS;
+		si.semmap = IPC_SEMMNS;
+		si.semume = IPC_SEMOPM;
+		si.semusz = 20;
+		si.semaem = IPC_SEMAEM;
+		if (cmd == SEM_INFO) {
+			int used = 0;
+			for (int i = 0; i < IPC_MNI; i++) used += g_sem[i].used;
+			si.semusz = used;
+			si.semaem = (int)g_sem_total;
+		}
+		bcopy_(out, &si, sizeof si);
+		*out_len = sizeof si;
+		int m = max_used(g_sem, sizeof *g_sem);
+		return m < 0 ? 0 : m;
+	}
+	long ix;
+	if (cmd == SEM_STAT || cmd == SEM_STAT_ANY) {
+		if (id < 0 || id >= IPC_MNI || !g_sem[id].used)
+			return TAWC_EINVAL;
+		ix = id;
+	} else {
+		ix = LOOKUP(g_sem, id, 0);
+		if (ix < 0) return ix;
+	}
+	struct semset *ss = &g_sem[ix];
+	switch (cmd) {
+	case IPC_STAT:
+	case SEM_STAT:
+	case SEM_STAT_ANY: {
+		if (cmd != SEM_STAT_ANY && !perm_ok(cl, &ss->perm, 0444))
+			return TAWC_EACCES;
+		struct semid64_ds ds;
+		bzero_(&ds, sizeof ds);
+		perm_out(&ds.sem_perm, &ss->perm);
+		ds.sem_otime = ss->otime;
+		ds.sem_ctime = ss->ctime;
+		ds.sem_nsems = (unsigned long)ss->nsems;
+		bcopy_(out, &ds, sizeof ds);
+		*out_len = sizeof ds;
+		return cmd == IPC_STAT ? 0 : make_id((int)ix, ss->perm.seq);
+	}
+	case IPC_SET: {
+		if (rq->data_len < sizeof(struct semid64_ds)) return TAWC_EFAULT;
+		if (!owner_ok(cl, &ss->perm)) return TAWC_EPERM;
+		struct semid64_ds ds;
+		bcopy_(&ds, data, sizeof ds);
+		perm_set(&ss->perm, &ds.sem_perm);
+		ss->ctime = now_sec();
+		return 0;
+	}
+	case IPC_RMID:
+		if (!owner_ok(cl, &ss->perm)) return TAWC_EPERM;
+		sem_free((int)ix);
+		return 0;
+	case GETVAL: case GETPID: case GETNCNT: case GETZCNT:
+		if (num < 0 || num >= ss->nsems) return TAWC_EINVAL;
+		if (!perm_ok(cl, &ss->perm, 0444)) return TAWC_EACCES;
+		if (cmd == GETVAL) return ss->sems[num].val;
+		if (cmd == GETPID) return ss->sems[num].pid;
+		return sem_waiters((int)ix);
+	case GETALL: {
+		if (!perm_ok(cl, &ss->perm, 0444)) return TAWC_EACCES;
+		uint16_t *o = (uint16_t *)out;
+		for (int i = 0; i < ss->nsems; i++)
+			o[i] = (uint16_t)ss->sems[i].val;
+		*out_len = sizeof *o * (size_t)ss->nsems;
+		return 0;
+	}
+	case SETVAL:
+		if (num < 0 || num >= ss->nsems) return TAWC_EINVAL;
+		if (val < 0 || val > IPC_SEMVMX) return TAWC_ERANGE;
+		if (!perm_ok(cl, &ss->perm, 0222)) return TAWC_EACCES;
+		ss->sems[num].val = (int32_t)val;
+		ss->sems[num].pid = cl->tgid;
+		undo_clear((int)ix, (int)num);
+		ss->ctime = now_sec();
+		wake_all(K_SEM, (int)ix);
+		return 0;
+	case SETALL: {
+		if (!perm_ok(cl, &ss->perm, 0222)) return TAWC_EACCES;
+		if (rq->data_len != sizeof(uint16_t) * (size_t)ss->nsems)
+			return TAWC_EFAULT;
+		const uint16_t *v = (const uint16_t *)data;
+		for (int i = 0; i < ss->nsems; i++)
+			if (v[i] > IPC_SEMVMX) return TAWC_ERANGE;
+		for (int i = 0; i < ss->nsems; i++) {
+			ss->sems[i].val = v[i];
+			ss->sems[i].pid = cl->tgid;
+		}
+		undo_clear((int)ix, -1);
+		ss->ctime = now_sec();
+		wake_all(K_SEM, (int)ix);
+		return 0;
+	}
+	}
+	return TAWC_EINVAL;
+}
+
+/* ---------- SysV shm ---------- */
+
+struct shmseg {
+	int used;
+	struct kperm perm;
+	size_t size;
+	int fd;                /* the broker's memfd */
+	long atime, dtime, ctime;
+	int cpid, lpid;
+	unsigned long nattch;
+};
+
+#define SHM_DEST_   01000
+#define SHM_LOCKED_ 02000
+#define SHM_RDONLY_ 010000
+#define SHM_EXEC_   0100000
+
+static struct shmseg *g_shm;   /* [IPC_SHMMNI] */
+static uint16_t g_shm_seq;
+
+/* Per-process attach counts. */
+struct attach {
+	struct attach *next;
+	int idx;
+	uint16_t seq;
+	unsigned long n;
+};
+static struct attach *g_attach[MAX_PROCS];
+
+static void shm_destroy(int ix)
+{
+	struct shmseg *sg = &g_shm[ix];
+	tawc_close(sg->fd);
+	sg->used = 0;
+	g_nobjects--;
+}
+
+static void shm_detach(int pi, int ix, unsigned long n, int tgid)
+{
+	struct shmseg *sg = &g_shm[ix];
+	sg->nattch -= n > sg->nattch ? sg->nattch : n;
+	sg->lpid = tgid;
+	sg->dtime = now_sec();
+	(void)pi;
+	if (sg->nattch == 0 && (sg->perm.mode & SHM_DEST_)) shm_destroy(ix);
+}
+
+static int proc_index(const struct proc *p) { return (int)(p - g_procs); }
+
+static struct attach *attach_find(int pi, int ix, int create)
+{
+	for (struct attach *a = g_attach[pi]; a; a = a->next)
+		if (a->idx == ix && a->seq == g_shm[ix].perm.seq) return a;
+	if (!create) return 0;
+	struct attach *a = b_alloc(sizeof *a);
+	a->idx = ix;
+	a->seq = g_shm[ix].perm.seq;
+	a->n = 0;
+	a->next = g_attach[pi];
+	g_attach[pi] = a;
+	return a;
+}
+
+static void attach_drop_all(struct proc *p)
+{
+	int pi = proc_index(p);
+	for (struct attach *a = g_attach[pi]; a;) {
+		struct attach *n = a->next;
+		if (g_shm[a->idx].used && g_shm[a->idx].perm.seq == a->seq)
+			shm_detach(pi, a->idx, a->n, p->tgid);
+		b_free(a);
+		a = n;
+	}
+	g_attach[pi] = 0;
+}
+
+static long shmget(const struct caller *cl, long key, long size, long flags)
+{
+	int k = (int)key;
+	if (k != IPC_PRIVATE) {
+		for (int i = 0; i < IPC_SHMMNI; i++) {
+			struct shmseg *sg = &g_shm[i];
+			if (!sg->used || sg->perm.key != k) continue;
+			if ((flags & IPC_CREAT) && (flags & IPC_EXCL))
+				return TAWC_EEXIST;
+			if (!perm_ok(cl, &sg->perm, (int)flags & 0777))
+				return TAWC_EACCES;
+			if ((unsigned long)size > sg->size) return TAWC_EINVAL;
+			return make_id(i, sg->perm.seq);
+		}
+		if (!(flags & IPC_CREAT)) return TAWC_ENOENT;
+	}
+	if ((unsigned long)size < IPC_SHMMIN || (unsigned long)size > IPC_SHMMAX)
+		return TAWC_EINVAL;
+	for (int i = 0; i < IPC_SHMMNI; i++) {
+		struct shmseg *sg = &g_shm[i];
+		if (sg->used) continue;
+		long fd = tawc_memfd_create("SYSV", 1 /* MFD_CLOEXEC */);
+		if (fd < 0) return TAWC_ENOMEM;
+		if (tawc_ftruncate((int)fd, size) < 0) {
+			tawc_close((int)fd);
+			return TAWC_ENOMEM;
+		}
+		bzero_(sg, sizeof *sg);
+		sg->used = 1;
+		sg->fd = (int)fd;
+		sg->size = (size_t)size;
+		perm_init(&sg->perm, cl, k, (int)flags);
+		sg->perm.seq = g_shm_seq++;
+		sg->cpid = cl->tgid;
+		sg->ctime = now_sec();
+		g_nobjects++;
+		return make_id(i, sg->perm.seq);
+	}
+	return TAWC_ENOSPC;
+}
+
+static long shm_lookup(long id)
+{
+	if (id < 0) return TAWC_EINVAL;
+	long ix = id % IPC_MNI;
+	if (ix >= IPC_SHMMNI || !g_shm[ix].used ||
+	    g_shm[ix].perm.seq != (uint16_t)(id / IPC_MNI))
+		return TAWC_EINVAL;
+	return ix;
+}
+
+static long shmat(const struct caller *cl, const struct ipc_req *rq,
+		  int *out_fd, int64_t *size)
+{
+	long ix = shm_lookup(rq->a[0]);
+	if (ix < 0) return ix;
+	long flags = rq->a[1];
+	struct shmseg *sg = &g_shm[ix];
+	int want = (flags & SHM_RDONLY_) ? 0444 : 0666;
+	if (flags & SHM_EXEC_) want |= 0111;
+	if (!perm_ok(cl, &sg->perm, want)) return TAWC_EACCES;
+	struct proc *p = proc_find(cl->tgid, 0);
+	if (!p) return TAWC_ENOMEM;
+	attach_find(proc_index(p), (int)ix, 1)->n++;
+	sg->nattch++;
+	sg->lpid = cl->tgid;
+	sg->atime = now_sec();
+	*out_fd = sg->fd;
+	*size = (int64_t)sg->size;
+	return 0;
+}
+
+/* The client's mmap failed after shmat, or it detached. */
+static long shmdt_(const struct caller *cl, const struct ipc_req *rq)
+{
+	long ix = shm_lookup(rq->a[0]);
+	if (ix < 0) return ix;
+	struct proc *p = proc_find(cl->tgid, 0);
+	struct attach *a = p ? attach_find(proc_index(p), (int)ix, 0) : 0;
+	if (!a || !a->n) return TAWC_EINVAL;
+	a->n--;
+	shm_detach(proc_index(p), (int)ix, 1, cl->tgid);
+	return 0;
+}
+
+/* A fork child holds its parent's attaches too. */
+static long shm_inherit(const struct caller *cl, const struct ipc_req *rq,
+			const char *data)
+{
+	struct proc *p = proc_find(cl->tgid, 0);
+	if (!p) return TAWC_ENOMEM;
+	const int32_t *ids = (const int32_t *)data;
+	size_t n = rq->data_len / sizeof *ids;
+	for (size_t i = 0; i < n; i++) {
+		long ix = shm_lookup(ids[i]);
+		if (ix < 0) continue;
+		attach_find(proc_index(p), (int)ix, 1)->n++;
+		g_shm[ix].nattch++;
+	}
+	return 0;
+}
+
+static long shmctl_(const struct caller *cl, const struct ipc_req *rq,
+		    const char *data, char *out, size_t *out_len)
+{
+	long id = rq->a[0], cmd = rq->a[1] & ~IPC_64_;
+	if (cmd == IPC_INFO) {
+		struct shminfo64 si;
+		bzero_(&si, sizeof si);
+		si.shmmax = IPC_SHMMAX;
+		si.shmmin = IPC_SHMMIN;
+		si.shmmni = IPC_SHMMNI;
+		si.shmseg = IPC_SHMMNI;
+		si.shmall = IPC_SHMALL;
+		bcopy_(out, &si, sizeof si);
+		*out_len = sizeof si;
+		int m = -1;
+		for (int i = 0; i < IPC_SHMMNI; i++) if (g_shm[i].used) m = i;
+		return m < 0 ? 0 : m;
+	}
+	if (cmd == SHM_INFO) {
+		struct shm_info si;
+		bzero_(&si, sizeof si);
+		int m = -1;
+		for (int i = 0; i < IPC_SHMMNI; i++) {
+			if (!g_shm[i].used) continue;
+			m = i;
+			si.used_ids++;
+			si.shm_tot += (g_shm[i].size + 4095) / 4096;
+		}
+		bcopy_(out, &si, sizeof si);
+		*out_len = sizeof si;
+		return m < 0 ? 0 : m;
+	}
+	long ix;
+	if (cmd == SHM_STAT || cmd == SHM_STAT_ANY) {
+		if (id < 0 || id >= IPC_SHMMNI || !g_shm[id].used)
+			return TAWC_EINVAL;
+		ix = id;
+	} else {
+		ix = shm_lookup(id);
+		if (ix < 0) return ix;
+	}
+	struct shmseg *sg = &g_shm[ix];
+	switch (cmd) {
+	case IPC_STAT:
+	case SHM_STAT:
+	case SHM_STAT_ANY: {
+		if (cmd != SHM_STAT_ANY && !perm_ok(cl, &sg->perm, 0444))
+			return TAWC_EACCES;
+		struct shmid64_ds ds;
+		bzero_(&ds, sizeof ds);
+		perm_out(&ds.shm_perm, &sg->perm);
+		ds.shm_segsz = sg->size;
+		ds.shm_atime = sg->atime;
+		ds.shm_dtime = sg->dtime;
+		ds.shm_ctime = sg->ctime;
+		ds.shm_cpid = sg->cpid;
+		ds.shm_lpid = sg->lpid;
+		ds.shm_nattch = sg->nattch;
+		bcopy_(out, &ds, sizeof ds);
+		*out_len = sizeof ds;
+		return cmd == IPC_STAT ? 0 : make_id((int)ix, sg->perm.seq);
+	}
+	case IPC_SET: {
+		if (rq->data_len < sizeof(struct shmid64_ds)) return TAWC_EFAULT;
+		if (!owner_ok(cl, &sg->perm)) return TAWC_EPERM;
+		struct shmid64_ds ds;
+		bcopy_(&ds, data, sizeof ds);
+		perm_set(&sg->perm, &ds.shm_perm);
+		sg->ctime = now_sec();
+		return 0;
+	}
+	case IPC_RMID:
+		if (!owner_ok(cl, &sg->perm)) return TAWC_EPERM;
+		/* Gone by key now; the segment lives while attached. */
+		sg->perm.mode |= SHM_DEST_;
+		sg->perm.key = IPC_PRIVATE;
+		if (sg->nattch == 0) shm_destroy((int)ix);
+		return 0;
+	case SHM_LOCK:
+	case SHM_UNLOCK:
+		if (!owner_ok(cl, &sg->perm)) return TAWC_EPERM;
+		if (cmd == SHM_LOCK) sg->perm.mode |= SHM_LOCKED_;
+		else sg->perm.mode &= ~(uint32_t)SHM_LOCKED_;
+		return 0;
+	}
+	return TAWC_EINVAL;
+}
+
+/* ---------- process exit ---------- */
 
 static void proc_exit(struct proc *p)
 {
 	for (struct undo *u = p->undos; u;) {
 		struct undo *n = u->next;
+		struct semset *ss = &g_sem[u->idx];
+		if (u->adj && ss->used && ss->perm.seq == u->seq &&
+		    u->num < ss->nsems) {
+			long v = (long)ss->sems[u->num].val + u->adj;
+			if (v < 0) v = 0;
+			if (v > IPC_SEMVMX) v = IPC_SEMVMX;
+			ss->sems[u->num].val = (int32_t)v;
+			ss->sems[u->num].pid = p->tgid;
+			wake_all(K_SEM, u->idx);
+		}
 		b_free(u);
 		u = n;
 	}
+	p->undos = 0;
+	attach_drop_all(p);
 	p->used = 0;
 }
 
@@ -621,14 +1188,17 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 		c->w[sl].kind = K_NONE;
 		return 0;
 	}
-	case IPC_OP_EXEC:
-		/* The image's threads and their wake fds are gone. */
+	case IPC_OP_EXEC: {
+		/* The old image's threads, wake fds and attaches are gone. */
 		for (int s = 0; s < WAKE_SLOTS; s++) {
 			if (c->w[s].efd >= 0) tawc_close(c->w[s].efd);
 			c->w[s].efd = -1;
 			c->w[s].kind = K_NONE;
 		}
+		struct proc *p = proc_find(c->tgid, 0);
+		if (p) attach_drop_all(p);
 		return 0;
+	}
 	case IPC_OP_MSGGET:
 		return msgget(&cl, rq->a[0], rq->a[1]);
 	case IPC_OP_MSGSND:
@@ -637,6 +1207,29 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 		return msgrcv(c, &cl, rq, out, out_len);
 	case IPC_OP_MSGCTL:
 		return msgctl(&cl, rq, data, out, out_len);
+	case IPC_OP_SEMGET:
+		return semget(&cl, rq->a[0], rq->a[1], rq->a[2]);
+	case IPC_OP_SEMOP:
+		return semop_(c, &cl, rq, data);
+	case IPC_OP_SEMCTL:
+		return semctl_(&cl, rq, data, out, out_len);
+	case IPC_OP_SHMGET:
+		return shmget(&cl, rq->a[0], rq->a[1], rq->a[2]);
+	case IPC_OP_SHMAT: {
+		int64_t size = 0;
+		long rv = shmat(&cl, rq, out_fd, &size);
+		if (rv == 0) {
+			bcopy_(out, &size, sizeof size);
+			*out_len = sizeof size;
+		}
+		return rv;
+	}
+	case IPC_OP_SHMDT:
+		return shmdt_(&cl, rq);
+	case IPC_OP_SHMCTL:
+		return shmctl_(&cl, rq, data, out, out_len);
+	case IPC_OP_SHM_INHERIT:
+		return shm_inherit(&cl, rq, data);
 	}
 	return TAWC_ENOSYS;
 }
@@ -716,7 +1309,6 @@ static void conn_serve(struct conn *c)
 	}
 	long s = TAWC_RAW(TAWC_SYS_sendmsg, c->fd, (long)&omh,
 			  MSG_DONTWAIT_ | MSG_NOSIGNAL_, 0, 0, 0);
-	if (out_fd >= 0) tawc_close(out_fd);
 	if (s < 0) conn_close(c);
 }
 
@@ -754,8 +1346,50 @@ static void conn_accept(void)
 	}
 }
 
+/* Hold none of the spawner's fds: its stdio and pipes would never see
+ * EOF while we live (a `$(...)` around the first SysV user, an adb
+ * shell, the app's log pipe). */
+static void drop_inherited_fds(int keep)
+{
+	long nul = tawc_openat(-100, "/dev/null", 2 /* O_RDWR */, 0);
+	for (int fd = 0; fd < 3; fd++) {
+		if (fd == keep) continue;
+		if (nul >= 0) TAWC_RAW(TAWC_SYS_dup3, nul, fd, 0, 0, 0, 0);
+		else tawc_close(fd);
+	}
+	if (nul > 2) tawc_close((int)nul);
+	long dfd = tawc_openat(-100, "/proc/self/fd",
+			       0200000 /* O_DIRECTORY */ | B_CLOEXEC, 0);
+	if (dfd < 0) {
+		for (int fd = 3; fd < 4096; fd++)
+			if (fd != keep) tawc_close(fd);
+		return;
+	}
+	char buf[2048];
+	for (;;) {
+		long n = tawc_getdents64((int)dfd, buf, sizeof buf);
+		if (n <= 0) break;
+		for (long off = 0; off < n;) {
+			unsigned short rl;
+			bcopy_(&rl, buf + off + 16, sizeof rl);
+			const char *name = buf + off + 19;
+			long fd = 0;
+			int digits = 0;
+			for (const char *c = name; *c >= '0' && *c <= '9'; c++) {
+				fd = fd * 10 + (*c - '0');
+				digits++;
+			}
+			if (digits && fd > 2 && fd != keep && fd != dfd)
+				tawc_close((int)fd);
+			off += rl;
+		}
+	}
+	tawc_close((int)dfd);
+}
+
 void tawcroot_ipc_broker_main(int listen_fd)
 {
+	drop_inherited_fds(listen_fd);
 	/* A clean slate: nothing blocked, the terminal's signals ignored
 	 * (setsid'd already, but stray pgrp signals), SIGPIPE ignored. */
 	uint64_t none = 0;
@@ -774,6 +1408,8 @@ void tawcroot_ipc_broker_main(int listen_fd)
 	g_conns = map(sizeof *g_conns * MAX_CONNS);
 	g_procs = map(sizeof *g_procs * MAX_PROCS);
 	g_msq = map(sizeof *g_msq * IPC_MNI);
+	g_sem = map(sizeof *g_sem * IPC_MNI);
+	g_shm = map(sizeof *g_shm * IPC_SHMMNI);
 	g_in = map(sizeof(struct ipc_req) + IPC_MAX_PAYLOAD);
 	g_out = map(sizeof(struct ipc_rep) + IPC_MAX_PAYLOAD);
 
