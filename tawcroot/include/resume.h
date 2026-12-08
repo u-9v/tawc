@@ -53,15 +53,22 @@ long tawcroot_rewind(ucontext_t *uc);
 
 enum {
 	TAWC_HANDOFF_POST_NONE = 0,
+	TAWC_HANDOFF_POST_SELECT,     /* syscalls_legacy_x86.c */
+	TAWC_HANDOFF_POST_OPEN,       /* syscalls_fs.c */
+	TAWC_HANDOFF_POST_TCSETS2,    /* syscalls_ioctl.c */
 	TAWC_HANDOFF_POST_COUNT_ = 16,
 };
 
-/* Post phase, at the marker: `rv` is the trampoline call's result,
- * `args` the guest's original arguments, `scratch` a handler-side copy
- * of the scratch area. Returns the guest's result. The block lives in
- * guest memory, so a post phase must cope with any contents. */
-typedef long (*tawcroot_handoff_post_fn)(long rv, const long args[6],
-					 void *scratch, size_t len);
+/* Post phase, at the marker, with `uc` already restored to the guest's
+ * original trap frame: `rv` is the trampoline call's result, `args` the
+ * guest's original arguments, `scratch` a handler-side copy of the
+ * scratch area (only 4-byte aligned). Returns the guest's result, or chains: starts another
+ * handoff from `uc` and returns its TAWCROOT_RV_RESUMED (a fallback
+ * that must wait too). Must not block. The block lives in guest
+ * memory, so a post phase must cope with any contents. */
+typedef long (*tawcroot_handoff_post_fn)(ucontext_t *uc, long rv,
+					 const long args[6], void *scratch,
+					 size_t len);
 
 /* Init-time registration of post phase `id` (1..COUNT_-1). */
 void tawcroot_handoff_register_post(int id, tawcroot_handoff_post_fn fn);

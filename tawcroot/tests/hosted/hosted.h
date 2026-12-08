@@ -62,11 +62,13 @@ typedef struct {
 #define th_teardown(v) th_view_teardown_impl(test_ctx, (v))
 
 /* Call the dispatch handler for `nr` exactly as the SIGSYS handler
- * would, with a synthesized args struct. The fs/fd/proc handlers
- * ignore the ucontext (NULL here) — do not th_sys() the sigmask
- * handlers in syscalls_control.c, which dereference it. Asserts that
- * a handler is registered for `nr`. Args are cast to long, so string
- * literals and pointers pass through unchanged. */
+ * would, with a synthesized args struct and trap frame. A rewound or
+ * handed-off call (resume.h) is then completed the way the guest and
+ * trampoline would, on the calling thread: don't th_sys() a call that
+ * blocks. Do not th_sys() the sigmask handlers in syscalls_control.c,
+ * which need a real frame. Asserts that a handler is registered for
+ * `nr`. Args are cast to long, so string literals and pointers pass
+ * through unchanged. */
 #define th_sys(nr, a, b, c, d, e, f)                                      \
 	th_sys_impl(test_ctx, (long)(nr), (long)(a), (long)(b),          \
 		    (long)(c), (long)(d), (long)(e), (long)(f))

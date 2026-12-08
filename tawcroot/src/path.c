@@ -535,17 +535,27 @@ void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
 
 long tawcroot_open_in_view(const char *guest_path)
 {
-	if (tawcroot_rootfs_fd < 0)
-		return tawc_openat(AT_FDCWD, guest_path,
-				   O_RDONLY | O_CLOEXEC, 0);
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	char *suffix = scratch->buf[0];
-	tawcroot_path_result r = tawcroot_path_translate(
-		guest_path, suffix, TAWCROOT_PATH_SCRATCH_SIZE,
-		TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
-	if (r.err) return r.err;
-	if (suffix[0] == 0) return TAWC_EISDIR;
-	return tawc_openat(r.base_fd, suffix, O_RDONLY | O_CLOEXEC, 0);
+	int base = AT_FDCWD;
+	const char *p = guest_path;
+	if (tawcroot_rootfs_fd >= 0) {
+		char *suffix = scratch->buf[0];
+		tawcroot_path_result r = tawcroot_path_translate(
+			guest_path, suffix, TAWCROOT_PATH_SCRATCH_SIZE,
+			TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
+		if (r.err) return r.err;
+		if (suffix[0] == 0) return TAWC_EISDIR;
+		base = r.base_fd;
+		p = suffix;
+	}
+	/* Like the kernel's may_open for MAY_EXEC: a FIFO or socket is
+	 * EACCES before any open, which for a FIFO would wait for a
+	 * writer inside the handler. */
+	struct stat st;
+	if (TAWC_RAW(TAWC_SYS_fstatat, base, (long)p, (long)&st, 0, 0, 0) == 0 &&
+	    (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)))
+		return TAWC_EACCES;
+	return tawc_openat(base, p, O_RDONLY | O_CLOEXEC, 0);
 }
 
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)

@@ -99,6 +99,9 @@ int tawcroot_handoff_finish(ucontext_t *uc)
 	    h.len > TAWCROOT_HANDOFF_SCRATCH_MAX)
 		return 0;
 	long rv = tawcroot_arch_handoff_result(uc);
+	/* A stale block below SP is harmless: the magic binds it to an
+	 * address only a live handoff puts SP at. */
+	tawcroot_arch_frame_restore(uc, h.frame);
 	tawcroot_handoff_post_fn fn = h.post ? g_post[h.post] : 0;
 	if (fn) {
 		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
@@ -111,11 +114,8 @@ int tawcroot_handoff_finish(ucontext_t *uc)
 						  (void *)(b + HDR_SIZE)) < 0)
 			rv = TAWC_EFAULT;
 		else
-			rv = fn(rv, args, buf, h.len);
+			rv = fn(uc, rv, args, buf, h.len);
 	}
-	/* A stale block below SP is harmless: the magic binds it to an
-	 * address only a live handoff puts SP at. */
-	tawcroot_arch_frame_restore(uc, h.frame);
-	tawcroot_arch_write_return(uc, rv);
+	if (rv != TAWCROOT_RV_RESUMED) tawcroot_arch_write_return(uc, rv);
 	return 1;
 }

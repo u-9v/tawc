@@ -112,6 +112,7 @@
 #define TAWC_SYS_pivot_root          __NR_pivot_root
 #define TAWC_SYS_poll                __NR_poll
 #define TAWC_SYS_ppoll               __NR_ppoll
+#define TAWC_SYS_pause               __NR_pause
 #define TAWC_SYS_prctl               __NR_prctl
 #define TAWC_SYS_pread64             __NR_pread64
 #define TAWC_SYS_prlimit64           __NR_prlimit64

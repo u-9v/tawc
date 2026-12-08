@@ -25,6 +25,7 @@
 #include "path_scratch.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
+#include "resume.h"
 #include "rescue.h"
 #include "shm.h"
 #include "syscalls_fs.h"
@@ -316,9 +317,61 @@ static long open_emulated_leaf(const struct fs_path *t, int flags, int mode)
 			   flags & ~(O_CREAT | O_EXCL), mode);
 }
 
-static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
+/* Opens that can wait without bound: a FIFO (for a peer) or a char
+ * device (a tty's carrier, a driver's own wait), without O_NONBLOCK.
+ * One fstatat probe on the opens that can reach an existing object;
+ * the rest pay nothing. A FIFO swapped in after the probe opens in the
+ * handler, as before. */
+static int open_may_block(int fd, const char *p, int flags)
+{
+	if (flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) return 0;
+	if ((flags & TAWC_O_TMPFILE) == TAWC_O_TMPFILE) return 0;
+	if ((flags & O_CREAT) && (flags & O_EXCL)) return 0;
+	struct stat st;
+	if (TAWC_RAW(TAWC_SYS_fstatat, fd, (long)p, (long)&st,
+		     (flags & O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0, 0, 0) != 0)
+		return 0;
+	return S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode);
+}
+
+struct open_scratch {
+	uint32_t erofs_creat_retry;
+	char     path[TAWCROOT_HANDOFF_SCRATCH_MAX - sizeof(uint32_t)];
+};
+
+static long open_post(ucontext_t *uc, long rv, const long args[6],
+		      void *scratch, size_t len)
 {
 	(void)uc;
+	(void)args;
+	const struct open_scratch *sc = scratch;
+	if (len >= sizeof sc->erofs_creat_retry && sc->erofs_creat_retry &&
+	    rv == TAWC_ENOENT)
+		return TAWC_EROFS;
+	return rv;
+}
+
+/* Hand the open off (resume.h); 0 when it doesn't fit. */
+static long open_handoff(ucontext_t *uc, const struct fs_path *t,
+			 const char *p, int flags, int mode, int erofs_retry,
+			 struct open_scratch *sc)
+{
+	size_t n = 0;
+	while (p[n]) n++;
+	if (n >= sizeof sc->path) return 0;
+	sc->erofs_creat_retry = (uint32_t)erofs_retry;
+	for (size_t i = 0; i <= n; i++) sc->path[i] = p[i];
+	size_t len = offsetof(struct open_scratch, path) + n + 1;
+	uintptr_t sa = tawcroot_handoff_scratch_addr(uc, len);
+	const long a[6] = { t->fd, (long)(sa + offsetof(struct open_scratch,
+							path)),
+			    flags, mode, 0, 0 };
+	return tawcroot_handoff(uc, TAWC_SYS_openat, a,
+				TAWC_HANDOFF_POST_OPEN, sc, len);
+}
+
+static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
 	int dirfd = (int)args->a;
 	int flags = (int)args->c;
 	int mode  = (int)args->d;
@@ -405,6 +458,16 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if ((flags & O_NOFOLLOW) && (flags & O_PATH)) {
 		long ofd = open_emulated_leaf(&t, flags, mode);
 		if (ofd != TAWC_ENOENT) return ofd;
+	}
+
+	/* Blocking opens wait in guest context. The scratch area reuses
+	 * buf[2]: translation is done with it. */
+	if (open_may_block(t.fd, p, flags)) {
+		_Static_assert(sizeof(struct open_scratch) <=
+			       TAWCROOT_PATH_SCRATCH_SIZE, "open scratch");
+		long h = open_handoff(uc, &t, p, flags, mode, erofs_creat_retry,
+				      (struct open_scratch *)scratch->buf[2]);
+		if (h != 0) return h;
 	}
 
 	long fd = tawc_openat(t.fd, p, flags, mode);
@@ -903,6 +966,7 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 void tawcroot_fs_register(void)
 {
 	tawcroot_dispatch_install(TAWC_SYS_openat,      handle_openat);
+	tawcroot_handoff_register_post(TAWC_HANDOFF_POST_OPEN, open_post);
 	tawcroot_dispatch_install(TAWC_SYS_readlinkat,  handle_readlinkat);
 	/* ENOSYS sends every caller back to the *at calls we translate;
 	 * untrapped they would resolve against the host. */
