@@ -23,4 +23,6 @@ to keep the Android memfd-reopen handling in
 `notes/tawcroot/bootstrap-and-modules.md`.
 
 Plan: [plans/tawcroot-ipc-broker.md](../plans/tawcroot-ipc-broker.md)
-(phase 5) moves the table into the shared IPC broker.
+moves the table into the IPC broker (notes/tawcroot/ipc-broker.md),
+which already serves SysV IPC; it needs a decision on read-only reopens
+first.
