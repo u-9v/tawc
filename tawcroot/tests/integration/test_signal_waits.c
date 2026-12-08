@@ -5,6 +5,9 @@
  * programs/static_signal_waits.c and programs/dynamic_signal_waits.c. */
 
 #include <cleat/test.h>
+#include <unistd.h>
+#include <sys/un.h>
+#include <sys/socket.h>
 
 #include <stdio.h>
 #include <sys/stat.h>
@@ -18,6 +21,22 @@
 #define FAKE_ROOTFS TAWCROOT_TEST_TMPDIR "/tawcroot-test-rootfs-signal-waits"
 
 static bool g_built;
+/* Android's shell domain (device test runs) may create neither FIFOs
+ * nor pathname sockets in the scratch dir; the app's domain may, in its
+ * data dir. The cases needing them skip where they can't be made. */
+static bool g_have_fifo, g_have_sock;
+
+static bool probe_path_socket(void)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s/probe.sock", FAKE_ROOTFS);
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return false;
+	bool ok = bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0;
+	close(fd);
+	unlink(sa.sun_path);
+	return ok;
+}
 
 static bool build_rootfs(void)
 {
@@ -27,9 +46,10 @@ static bool build_rootfs(void)
 	};
 	rh_rmrf(FAKE_ROOTFS);
 	g_built = rh_build_rootfs(FAKE_ROOTFS, bins) &&
-		  rh_mkdir_p(FAKE_ROOTFS "/dev", 0755) &&
-		  mkfifo(FAKE_ROOTFS "/fifo", 0755) == 0 &&
-		  chmod(FAKE_ROOTFS "/fifo", 0755) == 0;
+		  rh_mkdir_p(FAKE_ROOTFS "/dev", 0755);
+	g_have_fifo = g_built && mkfifo(FAKE_ROOTFS "/fifo", 0755) == 0 &&
+		      chmod(FAKE_ROOTFS "/fifo", 0755) == 0;
+	g_have_sock = g_built && probe_path_socket();
 	return g_built;
 }
 
@@ -64,6 +84,20 @@ static int run_tawcroot(const char *c)
 		test_int_eq(run_tawcroot(#c), 42);  \
 	}
 
+/* A case that needs `have`, skipped (with a note) without it. */
+#define CASE_NEEDS(c, have, what)                                    \
+	test(signal_waits_##c)                                       \
+	{                                                            \
+		test_true(build_rootfs());                           \
+		if (!(have)) {                                       \
+			printf("    skipping (can't create a %s here)\n", \
+			       what);                                \
+			return;                                      \
+		}                                                    \
+		NATIVE_EQ(#c);                                       \
+		test_int_eq(run_tawcroot(#c), 42);                   \
+	}
+
 CASE(ppoll)
 CASE(pselect6)
 CASE(epoll_pwait)
@@ -85,26 +119,26 @@ CASE(accept4_stopcont)
 CASE(accept_eintr)
 CASE(accept_restart)
 CASE(accept_stopcont)
-CASE(fifo_eintr)
-CASE(fifo_restart)
-CASE(fifo_nonblock)
-CASE(term_fifo)
-CASE(exec_fifo)
-CASE(connect_eintr)
-CASE(connect_restart)
+CASE_NEEDS(fifo_eintr, g_have_fifo, "FIFO")
+CASE_NEEDS(fifo_restart, g_have_fifo, "FIFO")
+CASE_NEEDS(fifo_nonblock, g_have_fifo, "FIFO")
+CASE_NEEDS(term_fifo, g_have_fifo, "FIFO")
+CASE_NEEDS(exec_fifo, g_have_fifo, "FIFO")
+CASE_NEEDS(connect_eintr, g_have_sock, "pathname socket")
+CASE_NEEDS(connect_restart, g_have_sock, "pathname socket")
 CASE(connect_abstract_eintr)
-CASE(term_connect)
-CASE(sendto_eintr)
-CASE(sendto_restart)
-CASE(sendmsg_eintr)
-CASE(sendmsg_restart)
+CASE_NEEDS(term_connect, g_have_sock, "pathname socket")
+CASE_NEEDS(sendto_eintr, g_have_sock, "pathname socket")
+CASE_NEEDS(sendto_restart, g_have_sock, "pathname socket")
+CASE_NEEDS(sendmsg_eintr, g_have_sock, "pathname socket")
+CASE_NEEDS(sendmsg_restart, g_have_sock, "pathname socket")
 CASE(legacy_select)
 CASE(legacy_poll)
 CASE(legacy_pause)
 CASE(legacy_epoll_wait)
 CASE(termios2)
 CASE(clone_stack)
-CASE(fork_handler_fifo)
+CASE_NEEDS(fork_handler_fifo, g_have_fifo, "FIFO")
 CASE(setlkw_high_fd)
 
 /* glibc-level: host only, `-r /` with the host binary. */
