@@ -26,3 +26,7 @@ Plan: [plans/tawcroot-ipc-broker.md](../plans/tawcroot-ipc-broker.md)
 moves the table into the IPC broker (notes/tawcroot/ipc-broker.md),
 which already serves SysV IPC; it needs a decision on read-only reopens
 first.
+
+Related, seen in LTP's setup (2026-12): `chmod` of a `/dev/shm/<name>`
+just created returns `ENOENT` (the name is emulated; path metadata
+writes don't reach it).
