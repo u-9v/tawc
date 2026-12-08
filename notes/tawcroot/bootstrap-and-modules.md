@@ -39,10 +39,10 @@ bound, no flash-write cost. Path-bearing syscalls under
 name table (ipc-broker.md §"POSIX `/dev/shm` names"), so every process
 of the rootfs sees the same names (`src/shm.c`):
 
-- `openat` asks the broker, which creates a
-  `memfd_create(name, MFD_ALLOW_SEALING)` on `O_CREAT` (`O_EXCL`
-  honoured, the mode kept for stat) and sends its fd over
-  `SCM_RIGHTS`. The guest gets a reopen of it via `/proc/self/fd/<n>`
+- `openat` asks the broker, which creates a memfd
+  (`MFD_ALLOW_SEALING`, always named `tawcroot-shm`) on `O_CREAT`
+  (`O_EXCL` honoured, the umask-masked mode kept for stat) and sends
+  its fd over `SCM_RIGHTS`. The guest gets a reopen of it via `/proc/self/fd/<n>`
   (its own description and access mode) where the kernel allows it,
   else the broker's description (shared offset, `O_RDWR`); see below
   for Android. `O_TRUNC` truncates the guest's fd.
@@ -71,14 +71,18 @@ is configured: `O_TMPFILE` needs owner write on the dir, and Arch ships
 `/` as 0555, which broke every Firefox tab there), which
 `/proc/self/fd` can reopen, when it is still private:
 
-- for a `/dev/shm` name: the broker says no other process ever
-  received the segment from it (it tracks openers per name), this
-  process still holds it besides the fd just received (a creator's
-  fd: otherwise it may live on only where we can't see), and nothing
-  here maps it. The broker holds the name meanwhile (others' opens
-  wait, a few syscalls) and takes the file as its segment at the end,
-  for every name linked to it. Every fd of ours naming it is `dup3`ed
-  over in place, keeping numbers, CLOEXEC, status flags and offset.
+- for a `/dev/shm` name: nothing here maps it, and the broker says no
+  other process ever received the segment from it (it tracks openers
+  per name). The copy to the file is made first; then the broker holds
+  every name of the segment while every fd of ours naming it is
+  replaced in place (each by its own description of the file, keeping
+  its number, access mode, status flags, offset and CLOEXEC), and takes
+  the file as its segment. Other processes' requests on a held name
+  retry for those few syscalls; this process's opens are serialized by
+  a lock. A CLONE_VM child doesn't migrate.
+- a guest `/proc/self/fd` reopen of a `/dev/shm` segment's fd (its
+  memfd name gives it away) is refused rather than migrated behind the
+  broker's back.
 - for a guest memfd reopened via `/proc/self/fd/<n>`: no other fd in
   `/proc/self/fd` and no mapping in `/proc/self/maps`.
 
@@ -88,7 +92,9 @@ read-only-shared regions become file-backed; ordinary IPC memory stays
 on memfds. Unnamed means nothing to unlink or sweep after a crash.
 Fds held where neither we nor the broker can see (a fork child, an
 `SCM_RIGHTS` peer) keep the old memfd if a migration happens anyway;
-neither browser shares a segment before reopening it read-only.
+neither browser shares a segment before reopening it read-only
+(Chromium creates `/dev/shm/.org.chromium.*` and reopens it read-only
+in the same process).
 
 Migrated files are tagged by mode `01600 | seals` with nlink 0, and
 the `fcntl` handler emulates `F_ADD_SEALS`/`F_GET_SEALS` for them from
@@ -98,8 +104,13 @@ enforces them.
 
 Known fidelity gaps vs. real `/dev/shm`:
 
-- A read-only open of a name another process also opened gets an
-  `O_RDWR` description on Android (no migration of a shared segment).
+- On Android, an open the kernel won't let us reopen (any memfd
+  segment) shares the broker's description: `O_RDWR`, and offset,
+  status flags and OFD locks shared with every such fd of every
+  process. A read-only open of a segment another process also opened
+  is one of those (a shared segment isn't migrated).
+- No broker (it can't be started) means no `/dev/shm`: names are
+  `ENOENT`.
 - The directory itself stats but can't be opened or listed (`ls
   /dev/shm`), and `chdir`/`chmod`/`chown`/`truncate`/`utimensat` of a
   name aren't intercepted (`chmod` gives `ENOENT`; `fchmod` on the fd

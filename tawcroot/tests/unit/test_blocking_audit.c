@@ -47,8 +47,10 @@ static const struct {
 	{ "rtnl_emu.c", "recvfrom", 1, "kernel netlink reply" },
 	{ "rtnl_emu.c", "sendto", 2, "MSG_DONTWAIT / kernel netlink" },
 	{ "shm.c", "nanosleep", 1, "1 ms retries while another process "
-				   "migrates a segment (its handler's "
-				   "critical section)" },
+				   "swaps a migrated segment's fds (its "
+				   "handler's critical section)" },
+	{ "shm.c", "futex", 2, "this process's open lock: one open, or the "
+			       "copy of one segment it migrates" },
 	{ "syscalls_fd.c", "fcntl", 2, "non-lock cmds; lock waits are "
 				       "handoffs" },
 	{ "syscalls_ioctl.c", "ioctl", 5, "gets, netdev; termios2 sets are "

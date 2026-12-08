@@ -144,12 +144,16 @@ name) and `PSHM_RENAME` act on names. Names count as objects: the
 broker stays up while one exists, as `/dev/shm` keeps names until
 unlink.
 
-Migration is two requests: begin (the segment is still the one the
-client fstat'ed, and the caller is the only process that received it,
-under every name sharing it) marks those names as held, so others'
-opens get `IPC_BUSY` and retry for the few syscalls it takes; end swaps
-the client's file in for every such name, or keeps the memfd when none
-comes. A client that dies in between leaves the old segment in place.
+Migration is two requests around the client's fd swap (the content
+copy is made before): begin (the segment is still the one the client
+fstat'ed, and the caller is the only process that received it, under
+every name sharing it) holds those names and returns a token; any
+request on a held name gets `IPC_BUSY` and retries; end presents the
+token and swaps the client's file in for every held name, or keeps the
+memfd when none comes. A connection that closes releases its holds,
+leaving the old segment in place. Every segment's memfd is named
+`tawcroot-shm`, so the client can tell one and never migrates it
+locally.
 
 `/proc/sysvipc/{msg,sem,shm}` are proc shadows filled from the broker
 (`IPC_OP_PROC_LIST`) in the kernel's layout, and `kernel.msgmax`,

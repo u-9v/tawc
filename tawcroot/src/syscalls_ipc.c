@@ -25,6 +25,7 @@
 #include "path_scratch.h"
 #include "raw_sys.h"
 #include "resume.h"
+#include "shm.h"
 #include "sysnr.h"
 #include "usercopy.h"
 
@@ -524,6 +525,7 @@ static void child_reset(int parent_tid, long flags)
 {
 	tawcroot_handoff_fork_child(parent_tid);
 	tawcroot_socket_after_fork();
+	tawcroot_shm_after_fork();
 	shm_after_fork();
 	tawcroot_ipc_after_fork(!!(flags & CLONE_FILES_));
 }

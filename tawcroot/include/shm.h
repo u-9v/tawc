@@ -61,11 +61,14 @@ long tawcroot_shm_migrate_guest_memfd(int fd);
  * call through. */
 int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret);
 
-/* shm_unlink, and link/rename between two names (`noreplace`:
- * RENAME_NOREPLACE). 0 / -errno. */
+/* shm_unlink, and link/rename between two names (`rflags`:
+ * RENAME_NOREPLACE / RENAME_EXCHANGE). 0 / -errno. */
 long tawcroot_shm_unlink(const char *name);
 long tawcroot_shm_link(const char *old, const char *nw, int rename,
-		       int noreplace);
+		       int rflags);
+
+/* A fork child: a parent thread may have held the open lock. */
+void tawcroot_shm_after_fork(void);
 
 /* Synthesize a stat for /dev/shm itself or for /dev/shm/<name>
  * (struct stat: the kernel newfstatat layout). */

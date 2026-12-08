@@ -171,12 +171,6 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 	return link_emulate(AT_FDCWD, hostp, src_in_bind, &tnew, npath, rv);
 }
 
-/* Order matters (link-emulation.md "linkat source detection"): an
- * emulated-name or store-resident source is detected BEFORE the host
- * attempt — a host link of the token symlink (lnk_file may be allowed)
- * or of an object fd would be an uncounted referrer. Only then the
- * host linkat; EACCES/EPERM engage emulation, except for a directory
- * source (the kernel's own EPERM). */
 /* link/rename between /dev/shm names are the IPC broker's (shm.h);
  * between a name and anything else, EXDEV, as across filesystems.
  * Fetches both paths into slots 0 and 2. Returns 1 with *rv set when
@@ -194,16 +188,25 @@ static int shm_two(struct tawcroot_path_scratch *scratch, const char *oldp,
 	int ok = tawcroot_fs_classify_shm(scratch->buf[0], &on);
 	int nk = tawcroot_fs_classify_shm(scratch->buf[2], &nn);
 	if (ok == SHM_PEEK_NONE && nk == SHM_PEEK_NONE) return 0;
-	if (ok != SHM_PEEK_NAME || nk != SHM_PEEK_NAME)
+	if (ok == SHM_PEEK_NAME && nk == SHM_PEEK_DIR)
+		*rv = rename ? TAWC_EISDIR : TAWC_EEXIST;
+	else if (ok != SHM_PEEK_NAME || nk != SHM_PEEK_NAME)
 		*rv = TAWC_EXDEV;
-	else if (rflags & ~RENAME_NOREPLACE)
+	else if (rflags & ~(unsigned int)(RENAME_NOREPLACE | RENAME_EXCHANGE))
+		*rv = TAWC_EINVAL;
+	else if ((rflags & RENAME_NOREPLACE) && (rflags & RENAME_EXCHANGE))
 		*rv = TAWC_EINVAL;
 	else
-		*rv = tawcroot_shm_link(on, nn, rename,
-					!!(rflags & RENAME_NOREPLACE));
+		*rv = tawcroot_shm_link(on, nn, rename, (int)rflags);
 	return 1;
 }
 
+/* Order matters (link-emulation.md "linkat source detection"): an
+ * emulated-name or store-resident source is detected BEFORE the host
+ * attempt — a host link of the token symlink (lnk_file may be allowed)
+ * or of an object fd would be an uncounted referrer. Only then the
+ * host linkat; EACCES/EPERM engage emulation, except for a directory
+ * source (the kernel's own EPERM). */
 static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -222,6 +225,8 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 						 flags);
 	}
 
+	if (flags & ~(0x400 /*AT_SYMLINK_FOLLOW*/ | AT_EMPTY_PATH))
+		return TAWC_EINVAL;
 	long rv;
 	if (shm_two(scratch, oldpath, (const char *)(uintptr_t)args->d, 0, 0,
 		    &rv))

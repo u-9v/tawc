@@ -75,25 +75,49 @@ static size_t name_len(const char *name)
 }
 
 /* A broker request about `name`. A name another process is migrating
- * is busy for the few syscalls that takes (its handler's critical
- * section): wait it out here. */
+ * is busy while it swaps fds (a handler's critical section of a few
+ * syscalls; the copy happens before): wait it out here, a little. No
+ * broker at all is a system without /dev/shm: ENOENT. */
 static long broker(uint32_t op, int64_t a0, int64_t a1, const char *data,
-		   size_t len, int *fd, int64_t *v)
+		   size_t len, int *fd, int64_t v[2])
 {
 	const int64_t a[6] = { a0, a1, 0, (int64_t)len, 0, 0 };
 	for (int tries = 0; ; tries++) {
 		struct ipc_rep rep;
-		int64_t out = 0;
-		long rv = tawcroot_ipc_call(op, a, data, len, &out, sizeof out,
+		int64_t out[2] = { 0, 0 };
+		long rv = tawcroot_ipc_call(op, a, data, len, out, sizeof out,
 					    &rep, fd);
+		if (rv == TAWC_ENOSYS || rv == TAWC_EIDRM) return TAWC_ENOENT;
 		if (rv != IPC_BUSY) {
-			if (v) *v = out;
+			if (v) { v[0] = out[0]; v[1] = out[1]; }
 			return rv;
 		}
-		if (tries >= 5000) return TAWC_EAGAIN;
+		/* Stopped mid-swap: report it as an interrupted call. */
+		if (tries >= 2000) return TAWC_EINTR;
 		struct { long s, ns; } ts = { 0, 1000000 };
 		(void)TAWC_RAW(TAWC_SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
 	}
+}
+
+/* Serializes this process's opens (and their migrations): a thread
+ * must not get the old segment while another swaps it. */
+static int g_mu;
+
+static void mu_lock(void)
+{
+	while (__atomic_exchange_n(&g_mu, 1, __ATOMIC_ACQUIRE))
+		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_mu, 128, 1, 0, 0, 0);
+}
+
+static void mu_unlock(void)
+{
+	__atomic_store_n(&g_mu, 0, __ATOMIC_RELEASE);
+	(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_mu, 128 | 1, 1, 0, 0, 0);
+}
+
+void tawcroot_shm_after_fork(void)
+{
+	if (g_mu) g_mu = 0;
 }
 
 /* A reopen of `fd` via /proc/self/fd: the guest's own description and
@@ -109,39 +133,44 @@ static long proc_reopen(int fd, int flags)
 	return tawc_openat(AT_FDCWD, path, oflags, 0);
 }
 
-static long migrate_fds(const int *fds, size_t n);
+static long migrate_prepare(int src, char *buf);
+static void migrate_commit(int tf, const int *fds, size_t n);
 static long fds_with_inode(unsigned long dev, unsigned long ino, int *out,
 			   size_t cap, char *buf);
 
-/* A narrower-mode open of a memfd segment: if the broker says no other
- * process ever received it, move it (every fd of ours naming it, and
- * the broker's) to a file, which /proc/self/fd can reopen. `fd` is
- * ours from the broker. 0 or -errno (nothing changed). */
+/* A narrower-mode open of a memfd segment: copy it to a file (which
+ * /proc/self/fd can reopen), then, if the broker agrees no other
+ * process ever received it, swap the file in for every fd of ours
+ * naming it and for the broker's. `fd` is ours from the broker. The
+ * caller holds g_mu. 0 or -errno (nothing changed). A CLONE_VM child
+ * (one connection per call) doesn't migrate. */
 static long migrate_ro(const char *name, int fd)
 {
+	if (tawcroot_ipc_foreign()) return TAWC_EBUSY;
 	struct stat st;
 	long r = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
-	if (r < 0) return r;
-	size_t nl = name_len(name);
-	const int64_t begin[6] = { 1, (int64_t)st.st_dev, (int64_t)st.st_ino,
-				   (int64_t)nl, 0, 0 };
-	struct ipc_rep rep;
-	r = tawcroot_ipc_call(IPC_OP_PSHM_MIGRATE, begin, name, nl, 0, 0, &rep,
-			      0);
 	if (r < 0) return r;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	int fds[64];
 	long n = fds_with_inode(st.st_dev, st.st_ino, fds, 64,
 				scratch->buf[0]);
-	/* Besides `fd`, this process must still hold the segment (its
-	 * creator's fd, say): with none, it may live on only where we
-	 * can't see (a fork child, an SCM_RIGHTS peer). */
-	r = n < 0 ? n : n < 2 ? TAWC_EBUSY : migrate_fds(fds, (size_t)n);
-	/* End: hand the broker the file (or nothing, keeping the memfd). */
-	const int64_t end[6] = { 0, 0, 0, (int64_t)nl, 0, 0 };
-	(void)tawcroot_ipc_call_fd(IPC_OP_PSHM_MIGRATE, end, name, nl,
-				   r == 0 ? fd : -1, &rep);
-	return r;
+	if (n < 0) return n;
+	long tf = migrate_prepare(fd, scratch->buf[0]);
+	if (tf < 0) return tf;
+	size_t nl = name_len(name);
+	const int64_t begin[6] = { 1, (int64_t)st.st_dev, (int64_t)st.st_ino,
+				   (int64_t)nl, 0, 0 };
+	struct ipc_rep rep;
+	long tok = tawcroot_ipc_call(IPC_OP_PSHM_MIGRATE, begin, name, nl, 0,
+				     0, &rep, 0);
+	if (tok <= 0) {
+		tawc_close((int)tf);
+		return tok < 0 ? tok : TAWC_EBUSY;
+	}
+	migrate_commit((int)tf, fds, (size_t)n);
+	const int64_t end[6] = { 0, tok, 0, 0, 0, 0 };
+	(void)tawcroot_ipc_call_fd(IPC_OP_PSHM_MIGRATE, end, 0, 0, fd, &rep);
+	return 0;
 }
 
 long tawcroot_shm_open(const char *name, int flags, int mode)
@@ -150,21 +179,29 @@ long tawcroot_shm_open(const char *name, int flags, int mode)
 	size_t nl = name_len(name);
 	if (nl > TAWCROOT_SHM_NAME_MAX) return TAWC_ENAMETOOLONG;
 
-	int fd = -1;
-	long r = broker(IPC_OP_PSHM_OPEN, flags, mode, name, nl, &fd, 0);
-	if (r < 0) return r;
-	if (fd < 0) return TAWC_EIO;
+	/* The creation mode is masked like any file's. */
+	long um = TAWC_RAW(TAWC_SYS_umask, 0, 0, 0, 0, 0, 0);
+	if (um >= 0) (void)TAWC_RAW(TAWC_SYS_umask, um, 0, 0, 0, 0, 0);
+	mode &= ~(int)(um >= 0 ? um : 0);
 
+	int fd = -1;
+	mu_lock();
+	long r = broker(IPC_OP_PSHM_OPEN, flags, mode, name, nl, &fd, 0);
+	if (r < 0 || fd < 0) {
+		mu_unlock();
+		return r < 0 ? r : TAWC_EIO;
+	}
 	long g = proc_reopen(fd, flags);
 	if (g < 0 && (flags & O_ACCMODE) != O_RDWR &&
 	    migrate_ro(name, fd) == 0)
 		g = proc_reopen(fd, flags);
+	mu_unlock();
 	if (g >= 0) {
 		tawc_close(fd);
 	} else {
 		/* Degraded but working: the broker's description (shared
-		 * offset, O_RDWR) — a segment another process holds can't
-		 * be migrated. */
+		 * offset and flags, O_RDWR), for a memfd segment another
+		 * process holds or that is mapped here. */
 		g = fd;
 		if (!(flags & O_CLOEXEC)) (void)tawc_fcntl(fd, F_SETFD, 0);
 	}
@@ -185,7 +222,7 @@ long tawcroot_shm_unlink(const char *name)
 }
 
 long tawcroot_shm_link(const char *old, const char *nw, int rename,
-		       int noreplace)
+		       int rflags)
 {
 	size_t ol = name_len(old), nl = name_len(nw);
 	if (ol > TAWCROOT_SHM_NAME_MAX || nl > TAWCROOT_SHM_NAME_MAX)
@@ -195,7 +232,7 @@ long tawcroot_shm_link(const char *old, const char *nw, int rename,
 	for (size_t i = 0; i < ol; i++) buf[i] = old[i];
 	for (size_t i = 0; i < nl; i++) buf[ol + i] = nw[i];
 	return broker(rename ? IPC_OP_PSHM_RENAME : IPC_OP_PSHM_LINK,
-		      (int64_t)ol, noreplace, buf, ol + nl, 0, 0);
+		      (int64_t)ol, rflags, buf, ol + nl, 0, 0);
 }
 
 /* ---------- migration to file backing ---------- */
@@ -356,34 +393,21 @@ static long fds_with_inode(unsigned long dev, unsigned long ino, int *out,
 	return scan_fds(0, 0, dev, ino, out, cap, buf);
 }
 
-/* Move the memfd behind `fds` (all naming one inode) onto a fresh
- * file: dup3 it over each fd so holders keep their numbers, CLOEXEC
- * state, status flags and offset. Refuses (-EBUSY) when the memfd is
- * visible anywhere else in this process — another fd or a mapping
- * would silently keep the old object. Fds in other processes (a child
- * forked in between) can't be seen; accepted, neither browser forks
- * between create and reopen. Returns 0 or -errno (nothing changed). */
-static long migrate_fds(const int *fds, size_t n)
+/* A file holding a copy of memfd `src`: an unnamed O_TMPFILE, tagged
+ * with `src`'s seals. Refuses (-EBUSY) while `src`'s memfd is mapped
+ * here: the mapping would keep the old object. Returns the file's fd
+ * or -errno. `buf` is one scratch buffer. */
+static long migrate_prepare(int src, char *buf)
 {
 	struct stat st;
-	long r = raw_fstat(fds[0], &st);
+	long r = raw_fstat(src, &st);
 	if (r < 0) return r;
-	for (size_t i = 1; i < n; i++) {
-		struct stat o;
-		r = raw_fstat(fds[i], &o);
-		if (r < 0) return r;
-		if (o.st_dev != st.st_dev || o.st_ino != st.st_ino)
-			return TAWC_EBUSY;
-	}
 	/* Memfds (shmem) answer F_GET_SEALS; plain files EINVAL. */
-	long seals = tawc_fcntl(fds[0], F_GET_SEALS, 0);
+	long seals = tawc_fcntl(src, F_GET_SEALS, 0);
 	if (seals < 0) return seals;
 	int root_fd = tawcroot_view_rootfs_fd();
 	if (root_fd < 0) return TAWC_ENOENT;
-
-	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	r = scan_fds(fds, n, st.st_dev, st.st_ino, 0, 0, scratch->buf[0]);
-	if (r == 0) r = maps_has_inode(st.st_dev, st.st_ino, scratch->buf[0]);
+	r = maps_has_inode(st.st_dev, st.st_ino, buf);
 	if (r != 0) return r > 0 ? TAWC_EBUSY : r;
 
 	/* Unnamed, so nothing to unlink or sweep; both dirs are
@@ -402,42 +426,65 @@ static long migrate_fds(const int *fds, size_t n)
 	r = TAWC_RAW(TAWC_SYS_fchmod, tf,
 		     SHM_FILE_TAG | (seals & SHM_SEAL_MASK), 0, 0, 0, 0);
 	if (r == 0 && st.st_size > 0)
-		r = copy_contents(fds[0], (int)tf, (long)st.st_size,
-				  scratch->buf[0]);
-	long fl = tawc_fcntl(fds[0], F_GETFL, 0);
-	long off = tawc_lseek(fds[0], 0, 1 /* SEEK_CUR */);
-	if (r == 0 && fl >= 0) r = tawc_fcntl((int)tf, F_SETFL, fl);
-	if (r == 0 && off > 0) {
-		long s2 = tawc_lseek((int)tf, off, 0 /* SEEK_SET */);
-		if (s2 < 0) r = s2;
-	}
+		r = copy_contents(src, (int)tf, (long)st.st_size, buf);
 	if (r < 0) {
 		tawc_close((int)tf);
 		return r;
 	}
+	return tf;
+}
+
+/* Put file `tf` in place of each of `fds` (all naming one memfd), so
+ * holders keep their numbers: each gets its own description of the
+ * file with its old access mode, status flags, offset and CLOEXEC.
+ * Closes `tf`. */
+static void migrate_commit(int tf, const int *fds, size_t n)
+{
 	for (size_t i = 0; i < n; i++) {
+		long fl = tawc_fcntl(fds[i], F_GETFL, 0);
 		long fdfl = tawc_fcntl(fds[i], F_GETFD, 0);
-		if (fdfl < 0) fdfl = 0;
-		(void)TAWC_RAW(TAWC_SYS_dup3, tf, fds[i],
-			       (fdfl & FD_CLOEXEC) ? O_CLOEXEC : 0, 0, 0, 0);
+		long off = tawc_lseek(fds[i], 0, 1 /* SEEK_CUR */);
+		long d = fl < 0 ? -1 : proc_reopen(tf, (int)fl);
+		if (d < 0) d = tawc_fcntl(tf, F_DUPFD_CLOEXEC, 0);
+		if (d < 0) continue;
+		if (fl >= 0) (void)tawc_fcntl((int)d, F_SETFL, fl);
+		if (off > 0) (void)tawc_lseek((int)d, off, 0 /* SEEK_SET */);
+		(void)TAWC_RAW(TAWC_SYS_dup3, d, fds[i],
+			       (fdfl >= 0 && (fdfl & FD_CLOEXEC)) ? O_CLOEXEC
+								  : 0,
+			       0, 0, 0);
+		tawc_close((int)d);
 	}
-	tawc_close((int)tf);
-	return 0;
+	tawc_close(tf);
 }
 
 long tawcroot_shm_migrate_guest_memfd(int fd)
 {
 	if (fd < 0 || tawcroot_fd_is_reserved(fd)) return TAWC_EBADF;
-	/* Only memfds: tmpfs files also answer F_GET_SEALS. */
-	char path[32], link[7];
+	/* Only the guest's own memfds (tmpfs files also answer
+	 * F_GET_SEALS); a /dev/shm segment is the broker's, which would
+	 * keep serving the memfd. */
+	static const char broker_seg[] = "/memfd:" IPC_PSHM_MEMFD_NAME;
+	char path[32], link[sizeof broker_seg];
 	long r = tawc_proc_fd_path(path, sizeof path, fd, 0);
 	if (r < 0) return r;
 	r = tawc_readlinkat(AT_FDCWD, path, link, sizeof link);
 	if (r < 0) return r;
-	if (r != sizeof link || memcmp(link, "/memfd:", sizeof link) != 0)
-		return TAWC_EINVAL;
+	if (r < 7 || memcmp(link, "/memfd:", 7) != 0) return TAWC_EINVAL;
+	if (r >= (long)sizeof broker_seg - 1 &&
+	    memcmp(link, broker_seg, sizeof broker_seg - 1) == 0)
+		return TAWC_EBUSY;
+	struct stat st;
+	r = raw_fstat(fd, &st);
+	if (r < 0) return r;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	int fds[1] = { fd };
-	return migrate_fds(fds, 1);
+	r = scan_fds(fds, 1, st.st_dev, st.st_ino, 0, 0, scratch->buf[0]);
+	if (r != 0) return r > 0 ? TAWC_EBUSY : r;
+	long tf = migrate_prepare(fd, scratch->buf[0]);
+	if (tf < 0) return tf;
+	migrate_commit((int)tf, fds, 1);
+	return 0;
 }
 
 int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret)
@@ -513,24 +560,25 @@ void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 	}
 }
 
-/* The segment behind `name` (not counted as an open) and its mode. */
-static long peek(const char *name, uint32_t *mode)
+/* The segment behind `name` (not counted as an open), its mode and
+ * its number of names. */
+static long peek(const char *name, uint32_t *mode, uint32_t *nlink)
 {
 	if (!name) return TAWC_EINVAL;
 	int fd = -1;
-	int64_t m = 0;
-	long r = broker(IPC_OP_PSHM_PEEK, 0, 0, name, name_len(name), &fd,
-			&m);
+	int64_t v[2] = { 0, 0 };
+	long r = broker(IPC_OP_PSHM_PEEK, 0, 0, name, name_len(name), &fd, v);
 	if (r < 0) return r;
 	if (fd < 0) return TAWC_EIO;
-	*mode = (uint32_t)m & 07777;
+	*mode = (uint32_t)v[0] & 07777;
+	*nlink = (uint32_t)v[1];
 	return fd;
 }
 
 long tawcroot_shm_stat_name(const char *name, struct stat *out)
 {
-	uint32_t mode;
-	long fd = peek(name, &mode);
+	uint32_t mode, nlink;
+	long fd = peek(name, &mode, &nlink);
 	if (fd < 0) return fd;
 	memset(out, 0, sizeof *out);
 	long rv = TAWC_RAW(TAWC_SYS_fstatat, fd, (long)"", (long)out,
@@ -538,6 +586,7 @@ long tawcroot_shm_stat_name(const char *name, struct stat *out)
 	tawc_close((int)fd);
 	if (rv < 0) return rv;
 	out->st_mode = S_IFREG | mode;
+	out->st_nlink = nlink;
 	out->st_uid = 0;
 	out->st_gid = 0;
 	return 0;
@@ -546,13 +595,14 @@ long tawcroot_shm_stat_name(const char *name, struct stat *out)
 long tawcroot_shm_statx_name(const char *name, struct statx *out,
 			     unsigned int mask)
 {
-	uint32_t mode;
-	long fd = peek(name, &mode);
+	uint32_t mode, nlink;
+	long fd = peek(name, &mode, &nlink);
 	if (fd < 0) return fd;
 	memset(out, 0, sizeof *out);
 	long rv = tawc_statx((int)fd, "", AT_EMPTY_PATH, mask, out);
 	if (rv == 0) {
 		out->stx_mode = (uint16_t)(S_IFREG | mode);
+		out->stx_nlink = nlink;
 		out->stx_uid = 0;
 		out->stx_gid = 0;
 		out->stx_mask |= STATX_TYPE | STATX_MODE | STATX_UID |
@@ -573,8 +623,8 @@ long tawcroot_shm_access_dir(void)
 
 long tawcroot_shm_access_name(const char *name)
 {
-	uint32_t mode;
-	long fd = peek(name, &mode);
+	uint32_t mode, nlink;
+	long fd = peek(name, &mode, &nlink);
 	if (fd < 0) return fd;
 	tawc_close((int)fd);
 	return 0;

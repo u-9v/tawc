@@ -361,26 +361,27 @@ static void drop_conn_locked(void)
 	}
 }
 
-long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
-		       size_t len, void *out, size_t out_cap,
-		       struct ipc_rep *rep, int *out_fd)
+static long call(uint32_t op, const int64_t a[6], const void *data,
+		 size_t len, int pass_fd, void *out, size_t out_cap,
+		 struct ipc_rep *rep, int *out_fd)
 {
 	if (out_fd) *out_fd = -1;
+	long fd, r;
 	if (foreign_process()) {
 		/* A vfork/posix_spawn child: a connection of its own, for
 		 * this call only. */
-		long fd = open_conn();
+		fd = open_conn();
 		if (fd < 0) return fd;
-		long r = round_trip((int)fd, op, a, data, len, -1, out, out_cap,
-				    rep, out_fd);
+		r = round_trip((int)fd, op, a, data, len, pass_fd, out, out_cap,
+			       rep, out_fd);
 		g_pending[0] = -1;
 		tawc_close((int)fd);
 		return r < 0 ? TAWC_EIDRM : rep->rv;
 	}
 	lock();
-	long fd = conn_locked();
-	long r = fd < 0 ? fd : round_trip((int)fd, op, a, data, len, -1, out,
-					  out_cap, rep, out_fd);
+	fd = conn_locked();
+	r = fd < 0 ? fd : round_trip((int)fd, op, a, data, len, pass_fd, out,
+				     out_cap, rep, out_fd);
 	if (fd >= 0 && r < 0) {
 		/* The broker is gone, and with it every object. */
 		drop_conn_locked();
@@ -390,29 +391,22 @@ long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
 	return r < 0 ? r : rep->rv;
 }
 
+long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
+		       size_t len, void *out, size_t out_cap,
+		       struct ipc_rep *rep, int *out_fd)
+{
+	return call(op, a, data, len, -1, out, out_cap, rep, out_fd);
+}
+
 long tawcroot_ipc_call_fd(uint32_t op, const int64_t a[6], const void *data,
 			  size_t len, int pass_fd, struct ipc_rep *rep)
 {
-	long fd, r;
-	if (foreign_process()) {
-		fd = open_conn();
-		if (fd < 0) return fd;
-		r = round_trip((int)fd, op, a, data, len, pass_fd, 0, 0, rep,
-			       0);
-		g_pending[0] = -1;
-		tawc_close((int)fd);
-		return r < 0 ? TAWC_EIDRM : rep->rv;
-	}
-	lock();
-	fd = conn_locked();
-	r = fd < 0 ? fd : round_trip((int)fd, op, a, data, len, pass_fd, 0, 0,
-				     rep, 0);
-	if (fd >= 0 && r < 0) {
-		drop_conn_locked();
-		r = TAWC_EIDRM;
-	}
-	unlock();
-	return r < 0 ? r : rep->rv;
+	return call(op, a, data, len, pass_fd, 0, 0, rep, 0);
+}
+
+int tawcroot_ipc_foreign(void)
+{
+	return foreign_process();
 }
 
 /* ---------- wake slots ---------- */

@@ -36,6 +36,8 @@
 #define IPC_SHMALL    (0x7fffffffffffffffUL - (1UL << 24))
 #define IPC_PSHM_MAX  4096    /* /dev/shm names */
 #define IPC_PSHM_NAME 255
+/* The memfd name of every /dev/shm segment, so shm.c can tell one. */
+#define IPC_PSHM_MEMFD_NAME "tawcroot-shm"
 
 /* rv of a /dev/shm request on a name another process is migrating
  * (shm.c): retry shortly. */
@@ -63,13 +65,15 @@ enum ipc_op {
 	IPC_OP_SHMCTL,          /* id, cmd; data in/out */
 	IPC_OP_SHM_INHERIT,     /* data: int ids[] attached in a fork child */
 	IPC_OP_SEM_NSEMS,       /* id -> nsems, no permission check */
-	IPC_OP_PSHM_OPEN,       /* flags, mode; data: name -> fd, rv 1 created */
-	IPC_OP_PSHM_PEEK,       /* data: name -> fd, v[0] mode (for stat) */
+	IPC_OP_PSHM_OPEN,       /* flags, mode; data: name -> fd, rv 1 created;
+				 * out: int64 mode, nlink */
+	IPC_OP_PSHM_PEEK,       /* data: name -> fd and out, not an open */
 	IPC_OP_PSHM_UNLINK,     /* data: name */
 	IPC_OP_PSHM_LINK,       /* a[0] old len; data: old new */
 	IPC_OP_PSHM_RENAME,     /* a[0] old len, a[1] noreplace; data: old new */
-	IPC_OP_PSHM_MIGRATE,    /* a[0] 1 begin (a[1] dev, a[2] ino) / 0 end
-				 * (SCM_RIGHTS: the new fd, or none) */
+	IPC_OP_PSHM_MIGRATE,    /* begin: a[0] 1, a[1] dev, a[2] ino, data:
+				 * name -> token; end: a[0] 0, a[1] token,
+				 * SCM_RIGHTS the new fd or none */
 	IPC_OP_PROC_LIST,       /* a[0] kind -> data: /proc/sysvipc text */
 	IPC_OP_COUNT_
 };
@@ -102,7 +106,7 @@ struct ipc_rep {
  * the protocol changes, so builds that differ (an app update during a
  * session) never share a broker. The client refuses guest binds and
  * connects with this prefix. */
-#define IPC_SOCK_PREFIX "tawcroot-ipc1-"
+#define IPC_SOCK_PREFIX "tawcroot-ipc2-"
 
 /* ---- broker (ipc_broker.c) ---- */
 
@@ -126,6 +130,9 @@ long tawcroot_ipc_call(uint32_t op, const int64_t a[6], const void *data,
 /* The same, passing `pass_fd` (-1: none) by SCM_RIGHTS. */
 long tawcroot_ipc_call_fd(uint32_t op, const int64_t a[6], const void *data,
 			  size_t len, int pass_fd, struct ipc_rep *rep);
+
+/* A CLONE_VM child of this process (one connection per call). */
+int tawcroot_ipc_foreign(void);
 
 /* The calling thread's wake slot, registering one if needed;
  * IPC_NO_WAKE when none can be had. */

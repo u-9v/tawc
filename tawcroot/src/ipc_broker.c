@@ -1163,7 +1163,12 @@ static long shmctl_(const struct caller *cl, const struct ipc_req *rq,
  * processes received a segment from us decides whether one of them may
  * migrate it (a read-only reopen, shm.c): only when it is the only one.
  * Processes that got it by fork or SCM_RIGHTS are invisible here, as to
- * shm.c's own checks. */
+ * shm.c's own checks.
+ *
+ * A migration holds every name of the segment (`hold`, a token begin
+ * returns and end presents) for the few syscalls the client takes to
+ * swap fds; any request on a held name is IPC_BUSY. A connection that
+ * closes drops its holds, keeping the old segment. */
 #define PSHM_OPENERS 4
 
 struct pshm {
@@ -1173,10 +1178,12 @@ struct pshm {
 	uint32_t mode;
 	int openers[PSHM_OPENERS];
 	int more;              /* openers overflowed */
-	int migrating;         /* tgid holding the name, 0 */
+	uint32_t hold;         /* migration token, 0 */
+	int hold_conn;
 };
 
 static struct pshm *g_pshm;   /* [IPC_PSHM_MAX] */
+static uint32_t g_hold_seq;
 
 static int name_eq(const char *a, const char *b)
 {
@@ -1184,7 +1191,7 @@ static int name_eq(const char *a, const char *b)
 	return *a == *b;
 }
 
-/* `data`/`len` hold a NUL-free name; copies it out, 0 or -errno. */
+/* `data`/`len` hold a name; copies it out, 0 or -errno. */
 static long name_get(const char *data, size_t len, char *out)
 {
 	if (len == 0 || len > IPC_PSHM_NAME) return TAWC_EINVAL;
@@ -1193,6 +1200,8 @@ static long name_get(const char *data, size_t len, char *out)
 		out[i] = data[i];
 	}
 	out[len] = 0;
+	if (out[0] == '.' && (!out[1] || (out[1] == '.' && !out[2])))
+		return TAWC_EINVAL;
 	return 0;
 }
 
@@ -1242,39 +1251,59 @@ static int pshm_only_opener(const struct pshm *e, int tgid)
 	return 1;
 }
 
-static int same_inode(int a, int b)
+static int fd_inode(int fd, uint64_t *dev, uint64_t *ino)
 {
-	struct stat sa, sb;
-	return TAWC_RAW(TAWC_SYS_fstat, a, (long)&sa, 0, 0, 0, 0) == 0 &&
-	       TAWC_RAW(TAWC_SYS_fstat, b, (long)&sb, 0, 0, 0, 0) == 0 &&
-	       sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+	struct stat st;
+	if (TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0)) return 0;
+	*dev = st.st_dev;
+	*ino = st.st_ino;
+	return 1;
+}
+
+static int same_segment(const struct pshm *a, const struct pshm *b)
+{
+	uint64_t d1, i1, d2, i2;
+	return a == b || (fd_inode(a->fd, &d1, &i1) &&
+			  fd_inode(b->fd, &d2, &i2) && d1 == d2 && i1 == i2);
+}
+
+static int pshm_nlink(const struct pshm *e)
+{
+	int n = 0;
+	for (int i = 0; i < IPC_PSHM_MAX; i++)
+		n += g_pshm[i].used && same_segment(&g_pshm[i], e);
+	return n;
 }
 
 #define O_CREAT_ 0100
 #define O_EXCL_  0200
 
 static long pshm_open(const struct caller *cl, const struct ipc_req *rq,
-		      const char *data, int peek, int *out_fd, int64_t *mode)
+		      const char *data, int peek, int *out_fd, int64_t v[2])
 {
 	char name[IPC_PSHM_NAME + 1];
 	long e = name_get(data, rq->data_len, name);
 	if (e < 0) return e;
 	long flags = rq->a[0];
 	struct pshm *p = pshm_find(name);
-	if (p && p->migrating && p->migrating != cl->tgid) return IPC_BUSY;
+	if (p && p->hold) return IPC_BUSY;
 	long created = 0;
 	if (p) {
 		if (!peek && (flags & O_CREAT_) && (flags & O_EXCL_))
 			return TAWC_EEXIST;
 	} else {
 		if (peek || !(flags & O_CREAT_)) return TAWC_ENOENT;
-		long fd = tawc_memfd_create(name, 2 /* MFD_ALLOW_SEALING */ |
-						  1 /* MFD_CLOEXEC */);
+		/* One recognisable name for every segment (shm.c refuses
+		 * to migrate these behind our back; memfd names are
+		 * capped below NAME_MAX). */
+		long fd = tawc_memfd_create(IPC_PSHM_MEMFD_NAME,
+					    2 /* MFD_ALLOW_SEALING */ |
+					    1 /* MFD_CLOEXEC */);
 		if (fd < 0) return fd;
 		p = pshm_new(name);
 		if (!p) {
 			tawc_close((int)fd);
-			return TAWC_ENFILE;
+			return TAWC_ENOSPC;
 		}
 		p->fd = (int)fd;
 		p->mode = (uint32_t)rq->a[1] & 07777;
@@ -1282,7 +1311,8 @@ static long pshm_open(const struct caller *cl, const struct ipc_req *rq,
 	}
 	if (!peek) pshm_note_opener(p, cl->tgid);
 	*out_fd = p->fd;
-	*mode = p->mode;
+	v[0] = p->mode;
+	v[1] = pshm_nlink(p);
 	return created;
 }
 
@@ -1297,32 +1327,47 @@ static long pshm_two(const struct ipc_req *rq, const char *data, char *old,
 	return e;
 }
 
+#define RENAME_NOREPLACE_ 1
+#define RENAME_EXCHANGE_  2
+
 static long pshm_link(const struct ipc_req *rq, const char *data, int rename)
 {
 	char old[IPC_PSHM_NAME + 1], nw[IPC_PSHM_NAME + 1];
 	long e = pshm_two(rq, data, old, nw);
 	if (e < 0) return e;
+	long rflags = rename ? rq->a[1] : 0;
 	struct pshm *o = pshm_find(old);
-	if (!o) return TAWC_ENOENT;
 	struct pshm *n = pshm_find(nw);
-	if (o == n) return 0;
-	if (n && (!rename || rq->a[1])) return TAWC_EEXIST;
-	if (rename) {
-		if (n) pshm_drop(n);
-		for (size_t k = 0; (o->name[k] = nw[k]); k++) {}
+	if ((o && o->hold) || (n && n->hold)) return IPC_BUSY;
+	if (!o) return TAWC_ENOENT;
+	if (!rename) {
+		if (n) return TAWC_EEXIST;
+		long fd = tawc_fcntl(o->fd, 1030 /* F_DUPFD_CLOEXEC */, 0);
+		if (fd < 0) return fd;
+		n = pshm_new(nw);
+		if (!n) {
+			tawc_close((int)fd);
+			return TAWC_ENOSPC;
+		}
+		n->fd = (int)fd;
+		n->mode = o->mode;
+		for (int i = 0; i < PSHM_OPENERS; i++)
+			n->openers[i] = o->openers[i];
+		n->more = o->more;
 		return 0;
 	}
-	long fd = tawc_fcntl(o->fd, 1030 /* F_DUPFD_CLOEXEC */, 0);
-	if (fd < 0) return fd;
-	n = pshm_new(nw);
-	if (!n) {
-		tawc_close((int)fd);
-		return TAWC_ENOSPC;
+	if (rflags & RENAME_EXCHANGE_) {
+		if (!n) return TAWC_ENOENT;
+		struct pshm t = *o;
+		for (size_t k = 0; (o->name[k] = n->name[k]); k++) {}
+		for (size_t k = 0; (n->name[k] = t.name[k]); k++) {}
+		return 0;
 	}
-	n->fd = (int)fd;
-	n->mode = o->mode;
-	for (int i = 0; i < PSHM_OPENERS; i++) n->openers[i] = o->openers[i];
-	n->more = o->more;
+	if (n && (rflags & RENAME_NOREPLACE_)) return TAWC_EEXIST;
+	/* Two names of one segment: POSIX's no-op. */
+	if (n && same_segment(o, n)) return 0;
+	if (n) pshm_drop(n);
+	for (size_t k = 0; (o->name[k] = nw[k]); k++) {}
 	return 0;
 }
 
@@ -1333,68 +1378,78 @@ static long pshm_unlink(const struct ipc_req *rq, const char *data)
 	if (e < 0) return e;
 	struct pshm *p = pshm_find(name);
 	if (!p) return TAWC_ENOENT;
+	if (p->hold) return IPC_BUSY;
 	pshm_drop(p);
 	return 0;
 }
 
-/* Begin: the caller alone holds `name` and may replace its segment;
- * others' opens of it are busy meanwhile. End: swap in the migrated fd
- * (for every name sharing the segment, links included), or keep the
- * old one when none comes. */
-static long pshm_migrate(const struct caller *cl, const struct ipc_req *rq,
-			 const char *data, int in_fd)
+/* Begin (a[0] = 1): the segment behind `name` is still (a[1], a[2]) and
+ * the caller is the only process that received it, under every name
+ * sharing it: hold them all, return the token. End (a[0] = 0, a[1] the
+ * token): swap the passed fd in for every held name, or keep the old
+ * segment when none comes; release. */
+static long pshm_migrate(struct conn *c, const struct caller *cl,
+			 const struct ipc_req *rq, const char *data, int in_fd)
 {
-	char name[IPC_PSHM_NAME + 1];
-	long ol = rq->a[3];
-	if (ol < 0 || (size_t)ol > rq->data_len) return TAWC_EINVAL;
-	long e = name_get(data, (size_t)ol, name);
-	if (e < 0) return e;
-	struct pshm *p = pshm_find(name);
-	if (rq->a[0]) {
-		if (!p) return TAWC_ENOENT;
-		struct stat st;
-		if (p->migrating ||
-		    TAWC_RAW(TAWC_SYS_fstat, p->fd, (long)&st, 0, 0, 0, 0) ||
-		    (int64_t)st.st_dev != rq->a[1] ||
-		    (int64_t)st.st_ino != rq->a[2])
-			return TAWC_EBUSY;
-		for (int i = 0; i < IPC_PSHM_MAX; i++) {
+	if (!rq->a[0]) {
+		uint32_t tok = (uint32_t)rq->a[1];
+		int old = -1;
+		for (int i = 0; tok && i < IPC_PSHM_MAX; i++) {
 			struct pshm *q = &g_pshm[i];
-			if (q->used && (q == p || same_inode(q->fd, p->fd)) &&
-			    (q->migrating || !pshm_only_opener(q, cl->tgid)))
-				return TAWC_EBUSY;
+			if (!q->used || q->hold != tok) continue;
+			q->hold = 0;
+			if (in_fd < 0) continue;
+			long d = tawc_fcntl(in_fd, 1030 /* F_DUPFD_CLOEXEC */,
+					    0);
+			if (d < 0) continue;
+			if (old < 0) old = q->fd;
+			else tawc_close(q->fd);
+			q->fd = (int)d;
 		}
-		for (int i = 0; i < IPC_PSHM_MAX; i++) {
-			struct pshm *q = &g_pshm[i];
-			if (q->used && (q == p || same_inode(q->fd, p->fd)))
-				q->migrating = cl->tgid;
-		}
+		if (old >= 0) tawc_close(old);
 		return 0;
 	}
-	int old = -1;
+	char name[IPC_PSHM_NAME + 1];
+	long e = name_get(data, rq->data_len, name);
+	if (e < 0) return e;
+	struct pshm *p = pshm_find(name);
+	if (!p) return TAWC_ENOENT;
+	uint64_t dev, ino;
+	if (!fd_inode(p->fd, &dev, &ino) || (int64_t)dev != rq->a[1] ||
+	    (int64_t)ino != rq->a[2])
+		return TAWC_EBUSY;
 	for (int i = 0; i < IPC_PSHM_MAX; i++) {
 		struct pshm *q = &g_pshm[i];
-		if (!q->used || q->migrating != cl->tgid) continue;
-		q->migrating = 0;
-		if (in_fd < 0) continue;
-		long d = tawc_fcntl(in_fd, 1030 /* F_DUPFD_CLOEXEC */, 0);
-		if (d < 0) continue;
-		if (old < 0) old = q->fd;
-		else tawc_close(q->fd);
-		q->fd = (int)d;
+		if (q->used && same_segment(q, p) &&
+		    (q->hold || !pshm_only_opener(q, cl->tgid)))
+			return TAWC_EBUSY;
 	}
-	if (old >= 0) tawc_close(old);
-	return 0;
+	uint32_t tok = ++g_hold_seq ? g_hold_seq : ++g_hold_seq;
+	for (int i = 0; i < IPC_PSHM_MAX; i++) {
+		struct pshm *q = &g_pshm[i];
+		if (q->used && same_segment(q, p)) {
+			q->hold = tok;
+			q->hold_conn = (int)(c - g_conns);
+		}
+	}
+	return tok;
 }
 
-/* A process that left: drop it from openers and finish any migration
- * it was in the middle of (keeping the old segment). */
+/* A connection that closed: release its holds (the old segment stays). */
+static void pshm_conn_closed(int conn)
+{
+	for (int i = 0; i < IPC_PSHM_MAX; i++)
+		if (g_pshm[i].used && g_pshm[i].hold &&
+		    g_pshm[i].hold_conn == conn)
+			g_pshm[i].hold = 0;
+}
+
+/* A process that left: it no longer counts as an opener. */
 static void pshm_proc_exit(int tgid)
 {
 	for (int i = 0; i < IPC_PSHM_MAX; i++) {
 		struct pshm *q = &g_pshm[i];
 		if (!q->used) continue;
-		if (q->migrating == tgid) q->migrating = 0;
 		for (int k = 0; k < PSHM_OPENERS; k++)
 			if (q->openers[k] == tgid) q->openers[k] = 0;
 	}
@@ -1629,12 +1684,12 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 		return shm_inherit(&cl, rq, data);
 	case IPC_OP_PSHM_OPEN:
 	case IPC_OP_PSHM_PEEK: {
-		int64_t mode = 0;
+		int64_t v[2] = { 0, 0 };
 		long rv = pshm_open(&cl, rq, data, rq->op == IPC_OP_PSHM_PEEK,
-				    out_fd, &mode);
+				    out_fd, v);
 		if (rv >= 0) {
-			bcopy_(out, &mode, sizeof mode);
-			*out_len = sizeof mode;
+			bcopy_(out, v, sizeof v);
+			*out_len = sizeof v;
 		}
 		return rv;
 	}
@@ -1645,7 +1700,7 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 	case IPC_OP_PSHM_RENAME:
 		return pshm_link(rq, data, 1);
 	case IPC_OP_PSHM_MIGRATE:
-		return pshm_migrate(&cl, rq, data, in_fd);
+		return pshm_migrate(c, &cl, rq, data, in_fd);
 	case IPC_OP_PROC_LIST:
 		return proc_list(rq->a[0], out, IPC_MAX_PAYLOAD, out_len);
 	}
@@ -1675,6 +1730,7 @@ static void conn_close(struct conn *c)
 		if (c->w[s].efd >= 0) tawc_close(c->w[s].efd);
 	TAWC_RAW(TAWC_SYS_epoll_ctl, g_epfd, 2 /* DEL */, c->fd, 0, 0, 0);
 	tawc_close(c->fd);
+	pshm_conn_closed((int)(c - g_conns));
 	c->used = 0;
 	g_nconns--;
 	if (p && --p->nconn == 0) proc_exit(p);
