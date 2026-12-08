@@ -21,6 +21,8 @@
 #include "raw_sys.h"
 #include "dispatch.h"
 #include "errno_neg.h"
+#include "filter_build.h"
+#include "resume.h"
 #include "rescue.h"
 #include "sigalt.h"
 #include "usercopy.h"
@@ -93,9 +95,21 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 	g_obs.calls          += 1;
 #endif
 
-	/* Unregistered numbers (traps only Android's filter asked for)
-	 * get -ENOSYS; see dispatch.h. */
-	long rv = tawcroot_dispatch_call(&args, uc);
+	/* The handoff trampoline's marker: finish that call. */
+	if ((uintptr_t)info->si_call_addr ==
+		    (uintptr_t)tawcroot_handoff_marker_ret &&
+	    tawcroot_handoff_finish(uc))
+		return;
+
+	/* Our TRAPs carry TAWCROOT_TRAP_DATA, which the kernel delivers
+	 * as si_errno; when both filters trap, ours (the newer) supplies
+	 * it. Without it only Android's filter trapped, and it would trap
+	 * the same call from our stub too, so there is nothing to forward
+	 * to: -ENOSYS, which callers handle as "fall back". That also
+	 * covers a rewound call Android traps (no loop) and unregistered
+	 * numbers; see dispatch.h. */
+	args.foreign = info->si_errno != (int)TAWCROOT_TRAP_DATA;
+	long rv = args.foreign ? TAWC_ENOSYS : tawcroot_dispatch_call(&args, uc);
 #ifdef TAWCROOT_TRACE
 	{
 		/* Build the trace line into a stack buffer and emit in one
@@ -116,7 +130,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 		TAWC_RAW(TAWC_SYS_write, 2, (long)line, (long)li, 0, 0, 0);
 	}
 #endif
-	tawcroot_arch_write_return(uc, rv);
+	if (rv != TAWCROOT_RV_RESUMED) tawcroot_arch_write_return(uc, rv);
 }
 
 #ifdef TAWCROOT_TESTHOST

@@ -171,3 +171,8 @@
 #define TAWC_SYS_utimensat           __NR_utimensat
 #define TAWC_SYS_utimes              __NR_utimes
 #define TAWC_SYS_write               __NR_write
+
+/* Masked waits (syscalls_wait.c). */
+#define TAWC_SYS_epoll_pwait2        __NR_epoll_pwait2
+#define TAWC_SYS_rt_sigsuspend       __NR_rt_sigsuspend
+#define TAWC_SYS_io_pgetevents       __NR_io_pgetevents

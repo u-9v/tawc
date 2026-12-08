@@ -65,6 +65,7 @@
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
+#include "resume.h"
 #include "usercopy.h"
 
 #define AF_UNIX_FAMILY  1
@@ -626,21 +627,20 @@ static long handle_sendmsg(const tawcroot_syscall_args *args, ucontext_t *uc)
 	return rtnl_send_fallback((int)args->a, rv, iov, mh.msg_iovlen);
 }
 
-/* Shared tail for getsockname / getpeername / accept4: after the kernel
- * fills (addr, addrlen) with a HOST sockaddr_un, reverse-translate the
+/* Shared tail for getsockname / getpeername: after the kernel fills
+ * (addr, addrlen) with a HOST sockaddr_un, reverse-translate the
  * sun_path back into the guest view so a server re-publishing its bound
  * path advertises a guest-visible path (and we don't leak the host
- * prefix). `nr` is the syscall to issue; for accept4 the return value
- * is the new fd (passed through). guest_addr/guest_lenp are out params;
- * either may be NULL (caller doesn't want the address). */
+ * prefix). `nr` is the syscall to issue. guest_addr/guest_lenp are out
+ * params; either may be NULL (caller doesn't want the address). */
 static long getname_with_reverse(int nr, long a, long guest_addr_l,
-				 long guest_lenp_l, long d)
+				 long guest_lenp_l)
 {
 	void *guest_addr = (void *)(uintptr_t)guest_addr_l;
 	void *guest_lenp = (void *)(uintptr_t)guest_lenp_l;
 	if (!guest_addr || !guest_lenp) {
-		/* No address requested (or accept4 with NULL addr): forward. */
-		return TAWC_RAW(nr, a, guest_addr_l, guest_lenp_l, d, 0, 0);
+		/* No address requested: forward. */
+		return TAWC_RAW(nr, a, guest_addr_l, guest_lenp_l, 0, 0, 0);
 	}
 	uint32_t guest_cap;
 	long e = tawc_copy_from_guest(&guest_cap, sizeof guest_cap, guest_lenp);
@@ -660,12 +660,7 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	_Static_assert(sizeof kbuf >= sizeof(struct tawc_sockaddr_un),
 		       "kernel sockaddr buffer must hold a full sockaddr_un");
 	uint32_t klen = sizeof kbuf;
-	/* An accepted fd stays CLOEXEC until its address is out, so one
-	 * we have to drop never reaches a sibling's fork+exec child. A
-	 * sibling closing and reusing the number first is not covered:
-	 * the kernel copies out before it installs the fd; we can't. */
-	long kd = nr == TAWC_SYS_accept4 ? d | O_CLOEXEC : d;
-	long rv = TAWC_RAW(nr, a, (long)&kbuf, (long)&klen, kd, 0, 0);
+	long rv = TAWC_RAW(nr, a, (long)&kbuf, (long)&klen, 0, 0, 0);
 	if (rv < 0) return rv;
 
 	long kern_len = (long)klen;
@@ -704,15 +699,7 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	else if ((copy && tawc_copy_to_guest(guest_addr, &kbuf, copy) < 0) ||
 		 tawc_copy_to_guest(guest_lenp, &report, sizeof report) < 0)
 		e2 = TAWC_EFAULT;
-	if (e2 == 0) {
-		if (nr == TAWC_SYS_accept4 && !(d & O_CLOEXEC))
-			TAWC_RAW(TAWC_SYS_fcntl, rv, F_SETFD, 0, 0, 0, 0);
-		return rv;
-	}
-	/* Like the kernel: an accepted connection whose address can't be
-	 * returned is dropped, not left open under an fd nobody knows. */
-	if (nr == TAWC_SYS_accept4) tawc_close((int)rv);
-	return e2;
+	return e2 == 0 ? rv : e2;
 }
 
 static long handle_getsockname(const tawcroot_syscall_args *args,
@@ -720,7 +707,7 @@ static long handle_getsockname(const tawcroot_syscall_args *args,
 {
 	(void)uc;
 	return getname_with_reverse(TAWC_SYS_getsockname, args->a,
-				    args->b, args->c, 0);
+				    args->b, args->c);
 }
 
 static long handle_getpeername(const tawcroot_syscall_args *args,
@@ -728,40 +715,26 @@ static long handle_getpeername(const tawcroot_syscall_args *args,
 {
 	(void)uc;
 	return getname_with_reverse(TAWC_SYS_getpeername, args->a,
-				    args->b, args->c, 0);
+				    args->b, args->c);
 }
 
-/* `accept` is RET_TRAP'd by Android's untrusted_app seccomp filter (the
- * app sandbox allows `accept4` but not the legacy `accept`). Glibc inside
- * a tawcroot-hosted chroot still calls the legacy `accept` for code that
- * predates SOCK_CLOEXEC, so without this handler gpg-agent et al see
- * accept return -ENOSYS and busy-loop on the accept-fail-then-retry path.
+#if defined(__x86_64__)
+/* Legacy `accept` is RET_TRAP'd by Android's untrusted_app filter (it
+ * allows only `accept4`), and glibc still issues it for code that
+ * predates SOCK_CLOEXEC; gpg-agent busy-loops on ENOSYS. Hand it off
+ * as accept4(fd, addr, addrlen, 0), so the wait runs in guest context
+ * and answers signals like accept4, which is not trapped at all.
  *
- * Convert accept(fd, addr, addrlen) -> accept4(fd, addr, addrlen, 0):
- * the fourth flags arg defaults to 0 which has identical semantics to
- * accept. The accept4 syscall is allowed by Android's filter, so issuing
- * it from our stub IP gets through.
- *
- * The peer address out-param is reverse-translated like getpeername:
- * an AF_UNIX peer that bound a filesystem path would otherwise hand the
- * accepting server the HOST sun_path. */
+ * The peer address is the kernel's, as for accept4 and recvfrom: a
+ * client that bound a pathname shows its host spelling. getpeername
+ * still reverse-translates. */
 static long handle_accept(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
-	return getname_with_reverse(TAWC_SYS_accept4, args->a,
-				    args->b, args->c, 0);
+	const long a[6] = { args->a, args->b, args->c, 0, 0, 0 };
+	return tawcroot_handoff(uc, TAWC_SYS_accept4, a,
+				TAWC_HANDOFF_POST_NONE, 0, 0);
 }
-
-/* accept4 carries flags in arg d; route through the same reverse-
- * translating path. Trapping it (not just legacy accept) is what makes
- * the peer-address reverse translation actually fire for modern
- * SOCK_CLOEXEC callers. */
-static long handle_accept4(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	return getname_with_reverse(TAWC_SYS_accept4, args->a,
-				    args->b, args->c, args->d);
-}
+#endif
 
 /* struct ucred mirror (SO_PEERCRED out-value): pid, uid, gid — three
  * 32-bit words. */
@@ -876,8 +849,9 @@ void tawcroot_socket_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_socket,      handle_socket);
 	tawcroot_dispatch_install(TAWC_SYS_bind,        handle_bind);
 	tawcroot_dispatch_install(TAWC_SYS_connect,     handle_connect);
+#if defined(__x86_64__)
 	tawcroot_dispatch_install(TAWC_SYS_accept,      handle_accept);
-	tawcroot_dispatch_install(TAWC_SYS_accept4,     handle_accept4);
+#endif
 	tawcroot_dispatch_install(TAWC_SYS_sendto,      handle_sendto);
 	tawcroot_dispatch_install(TAWC_SYS_sendmsg,     handle_sendmsg);
 	tawcroot_dispatch_install(TAWC_SYS_getsockname, handle_getsockname);

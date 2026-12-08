@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 #include <ucontext.h>
 
 #include "arch.h"
@@ -32,6 +33,12 @@ void tawcroot_dispatch_install(int nr, tawcroot_handler_fn fn);
  * evaluates them; the handler still gets every shape the stacked
  * Android filter traps, so it must handle all arguments. */
 void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k);
+
+/* Also trap `nr` when args[arg] is a non-NULL pointer outside
+ * [lo, hi) (TAWC_TRAP_ARG_NONNULL_OUTSIDE): one of the guest's, not a
+ * tawcroot table a rewound call points into. */
+void tawcroot_dispatch_trap_if_outside(int nr, int arg, uintptr_t lo,
+				       uintptr_t hi);
 
 /* The filter's view of `nr`: its predicates, none if unconditional. */
 void tawcroot_dispatch_trap(int nr, struct tawcroot_trap *out);

@@ -21,11 +21,12 @@
 #include "exec_handler.h"
 #include "syscalls_fs.h"
 #include "syscalls_socket.h"
+#include "syscalls_wait.h"
 #include "sysnr.h"
 
 static tawcroot_handler_fn g_dispatch[TAWCROOT_DISPATCH_MAX];
 
-#define MAX_PREDS 24
+#define MAX_PREDS 40
 static struct {
 	int                nr;
 	tawcroot_trap_pred p;
@@ -64,14 +65,14 @@ void tawcroot_dispatch_install(int nr, tawcroot_handler_fn fn)
 	g_dispatch[nr] = fn;
 }
 
-void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k)
+static void add_pred(int nr, tawcroot_trap_pred p, int arg)
 {
-	tawcroot_trap_pred p = { (uint8_t)op, (uint8_t)arg, k };
 	int per_nr = 0;
 	for (size_t i = 0; i < g_n_preds; i++) {
 		if (g_preds[i].nr != nr) continue;
 		if (g_preds[i].p.op == p.op && g_preds[i].p.arg == p.arg &&
-		    g_preds[i].p.k == p.k)
+		    g_preds[i].p.k == p.k && g_preds[i].p.lo == p.lo &&
+		    g_preds[i].p.hi == p.hi)
 			return;  /* re-registration */
 		per_nr++;
 	}
@@ -81,6 +82,24 @@ void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k)
 	g_preds[g_n_preds].nr = nr;
 	g_preds[g_n_preds].p  = p;
 	g_n_preds++;
+}
+
+void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k)
+{
+	if (op != TAWC_TRAP_ARG_GE && op != TAWC_TRAP_ARG_EQ)
+		die("bad trap predicate for", nr, 72);
+	add_pred(nr, (tawcroot_trap_pred){ .op = (uint8_t)op,
+					   .arg = (uint8_t)arg, .k = k }, arg);
+}
+
+void tawcroot_dispatch_trap_if_outside(int nr, int arg, uintptr_t lo,
+				       uintptr_t hi)
+{
+	if (lo == 0 || hi <= lo || ((uint64_t)lo >> 32) != ((uint64_t)hi >> 32))
+		die("bad trap range for", nr, 72);
+	add_pred(nr, (tawcroot_trap_pred){
+			     .op = TAWC_TRAP_ARG_NONNULL_OUTSIDE,
+			     .arg = (uint8_t)arg, .lo = lo, .hi = hi }, arg);
 }
 
 void tawcroot_dispatch_trap(int nr, struct tawcroot_trap *out)
@@ -108,6 +127,7 @@ void tawcroot_dispatch_init(void)
 	tawcroot_exec_register();
 	tawcroot_socket_register();
 	tawcroot_chroot_register();
+	tawcroot_wait_register();
 
 	/* close traps only at or above the reserved floor (fdtab.h): the
 	 * closefrom loops of fork+exec callers stay off the handler, and

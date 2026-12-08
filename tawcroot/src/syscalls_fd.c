@@ -378,6 +378,16 @@ void tawcroot_fd_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_dup3,        handle_dup3);
 	tawcroot_dispatch_install(TAWC_SYS_fchdir,      handle_fchdir);
 	tawcroot_dispatch_install(TAWC_SYS_fcntl,       handle_fcntl);
+	/* fcntl traps only for what handle_fcntl acts on: reserved fds
+	 * (at or above the floor, like close) and the seal commands shm.c
+	 * emulates. Everything else, F_SETLKW and F_OFD_SETLKW included,
+	 * runs natively, so a lock wait answers signals. */
+	tawcroot_dispatch_trap_if(TAWC_SYS_fcntl, TAWC_TRAP_ARG_GE, 0,
+				  TAWCROOT_RESERVED_FD_BASE);
+	tawcroot_dispatch_trap_if(TAWC_SYS_fcntl, TAWC_TRAP_ARG_EQ, 1,
+				  F_ADD_SEALS);
+	tawcroot_dispatch_trap_if(TAWC_SYS_fcntl, TAWC_TRAP_ARG_EQ, 1,
+				  F_GET_SEALS);
 	tawcroot_dispatch_install(TAWC_SYS_getdents64,  handle_getdents64);
 	tawcroot_ioctl_register();
 #if defined(__x86_64__)

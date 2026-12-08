@@ -46,3 +46,63 @@ static inline uintptr_t tawcroot_arch_resume_pc(const ucontext_t *uc)
 {
 	return (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
 }
+
+/* Syscall argument register i (0..5) in the saved frame. */
+static inline void tawcroot_arch_set_arg(ucontext_t *uc, int i, long v)
+{
+	static const int reg[6] = { REG_RDI, REG_RSI, REG_RDX,
+				    REG_R10, REG_R8,  REG_R9 };
+	uc->uc_mcontext.gregs[reg[i]] = (greg_t)v;
+}
+
+static inline void tawcroot_arch_set_pc(ucontext_t *uc, uintptr_t pc)
+{
+	uc->uc_mcontext.gregs[REG_RIP] = (greg_t)pc;
+}
+
+/* `syscall` is 0f 05. */
+#define TAWCROOT_ARCH_SYSCALL_INSN_LEN 2
+static inline int tawcroot_arch_is_syscall_insn(const unsigned char *p)
+{
+	return p[0] == 0x0f && p[1] == 0x05;
+}
+
+static inline void tawcroot_arch_set_sp(ucontext_t *uc, uintptr_t sp)
+{
+	uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
+}
+
+static inline void tawcroot_arch_set_nr(ucontext_t *uc, long nr)
+{
+	uc->uc_mcontext.gregs[REG_RAX] = (greg_t)nr;
+}
+
+/* Where the handoff trampoline leaves the call's result for the
+ * marker trap (the marker's number overwrites rax). */
+static inline long tawcroot_arch_handoff_result(const ucontext_t *uc)
+{
+	return (long)uc->uc_mcontext.gregs[REG_RDI];
+}
+
+/* Bytes below SP a signal or call may not touch (the ABI red zone). */
+#define TAWCROOT_ARCH_RED_ZONE 128
+
+/* The registers a handoff saves and restores: gregs[REG_R8..REG_EFL],
+ * every GPR plus rip and eflags. */
+#define TAWCROOT_ARCH_FRAME_WORDS 18
+_Static_assert(REG_R8 == 0, "gregs layout");
+_Static_assert(REG_EFL == 17, "gregs layout");
+
+static inline void tawcroot_arch_frame_save(const ucontext_t *uc,
+					    uint64_t *out)
+{
+	for (int i = 0; i < TAWCROOT_ARCH_FRAME_WORDS; i++)
+		out[i] = (uint64_t)uc->uc_mcontext.gregs[i];
+}
+
+static inline void tawcroot_arch_frame_restore(ucontext_t *uc,
+					       const uint64_t *in)
+{
+	for (int i = 0; i < TAWCROOT_ARCH_FRAME_WORDS; i++)
+		uc->uc_mcontext.gregs[i] = (greg_t)in[i];
+}
