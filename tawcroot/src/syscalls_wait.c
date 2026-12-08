@@ -15,11 +15,13 @@
  * g_masks entries are immutable once published: a rewound register
  * may still point at one after the call (the register rule), and a
  * signal handler running between the rewind and the re-execution may
- * make the same kind of call. Entry 0 is the {NULL, 8} pack for a
- * pselect6/io_pgetevents pack whose mask pointer is NULL. When the
- * table is full, the call is handed off (resume.h) with its mask in
- * the save block instead: still in guest context, but at a tawcroot
- * PC. */
+ * make the same kind of call. They differ from the guest's mask only
+ * in SIGSYS. Entry 0 is the {NULL, 8} pack for a pselect6/io_pgetevents
+ * pack whose mask pointer is NULL. When the table is full (or the
+ * instruction can't be re-read for a rewind), the call is handed off
+ * (resume.h) with its mask in the slot's scratch: still in guest
+ * context, but at a tawcroot PC. With no slot either, -EINTR: a wait
+ * may always return early, and the caller retries. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -49,8 +51,18 @@ struct wait_mask {
 	uint32_t pad_;
 };
 
-static struct wait_mask g_masks[N_MASKS] __attribute__((aligned(64)));
+/* One page, read-only except while an entry is appended (under
+ * g_add_lock): a guest that reuses a rewound register as its own
+ * pointer can't write through it. */
+static struct wait_mask g_masks[N_MASKS] __attribute__((aligned(4096)));
+_Static_assert(sizeof g_masks == 4096, "one page");
 static uint32_t g_n_masks = 1;   /* entry 0 is the NULL pack */
+static int g_add_lock;
+
+static void table_writable(int w)
+{
+	(void)tawc_mprotect(g_masks, sizeof g_masks, w ? 3 : 1);
+}
 
 /* The published entry holding `m`, or NULL when the table is full. */
 static struct wait_mask *mask_entry(uint64_t m)
@@ -61,19 +73,25 @@ static struct wait_mask *mask_entry(uint64_t m)
 		if (__atomic_load_n(&g_masks[i].ready, __ATOMIC_ACQUIRE) &&
 		    g_masks[i].mask == m)
 			return &g_masks[i];
-	/* Racing adders may both add `m`: harmless duplicates. */
-	for (;;) {
-		if (n >= N_MASKS) return 0;
-		if (__atomic_compare_exchange_n(&g_n_masks, &n, n + 1, 0,
-						__ATOMIC_ACQ_REL,
-						__ATOMIC_ACQUIRE))
-			break;
+	if (n >= N_MASKS) return 0;
+	/* Adders serialize (rare: one per distinct mask). A fork child
+	 * of a holder sees the lock taken: it reuses what is there. */
+	if (__atomic_exchange_n(&g_add_lock, 1, __ATOMIC_ACQUIRE)) return 0;
+	struct wait_mask *e = 0;
+	n = __atomic_load_n(&g_n_masks, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 1; i < n && !e; i++)
+		if (g_masks[i].mask == m) e = &g_masks[i];
+	if (!e && n < N_MASKS) {
+		table_writable(1);
+		e = &g_masks[n];
+		e->mask = m;
+		e->pack.p = (uint64_t)(uintptr_t)&e->mask;
+		e->pack.n = sizeof e->mask;
+		__atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
+		table_writable(0);
+		__atomic_store_n(&g_n_masks, n + 1, __ATOMIC_RELEASE);
 	}
-	struct wait_mask *e = &g_masks[n];
-	e->mask = m;
-	e->pack.p = (uint64_t)(uintptr_t)&e->mask;
-	e->pack.n = sizeof e->mask;
-	__atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_add_lock, 0, __ATOMIC_RELEASE);
 	return e;
 }
 
@@ -104,16 +122,16 @@ static long wait_direct(const tawcroot_syscall_args *args, ucontext_t *uc,
 	long e = fetch_mask(a[mi], a[si], &m);
 	if (e < 0) return e;
 	struct wait_mask *ent = mask_entry(m);
-	if (ent) {
-		long rv = tawcroot_rewind(uc);
-		if (rv == TAWCROOT_RV_RESUMED)
-			tawcroot_arch_set_arg(uc, mi,
-					      (long)(uintptr_t)&ent->mask);
-		return rv;
+	if (ent && tawcroot_rewind(uc) == TAWCROOT_RV_RESUMED) {
+		tawcroot_arch_set_arg(uc, mi, (long)(uintptr_t)&ent->mask);
+		return TAWCROOT_RV_RESUMED;
 	}
-	a[mi] = (long)tawcroot_handoff_scratch_addr(uc, sizeof m);
-	return tawcroot_handoff(uc, args->nr, a, TAWC_HANDOFF_POST_NONE, &m,
-				sizeof m);
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0) return TAWC_EINTR;
+	__builtin_memcpy(h.scratch, &m, sizeof m);
+	a[mi] = (long)(uintptr_t)h.scratch;
+	return tawcroot_handoff_commit(uc, &h, args->nr, a,
+				       TAWC_HANDOFF_POST_NONE, sizeof m);
 }
 
 /* {mask, size} pack pointer in argument 5. */
@@ -126,27 +144,26 @@ static long wait_packed(const tawcroot_syscall_args *args, ucontext_t *uc)
 				 (const void *)(uintptr_t)a[5]) < 0)
 		return TAWC_EFAULT;
 	const struct sigset_pack *target = &g_masks[0].pack;
-	struct { uint64_t mask; struct sigset_pack pack; } spill;
-	int spill_needed = 0;
+	uint64_t m = 0;
 	if (pk.p) {
-		long e = fetch_mask((long)pk.p, (long)pk.n, &spill.mask);
+		long e = fetch_mask((long)pk.p, (long)pk.n, &m);
 		if (e < 0) return e;
-		struct wait_mask *ent = mask_entry(spill.mask);
-		if (ent) target = &ent->pack;
-		else spill_needed = 1;
+		struct wait_mask *ent = mask_entry(m);
+		target = ent ? &ent->pack : 0;
 	}
-	if (!spill_needed) {
-		long rv = tawcroot_rewind(uc);
-		if (rv == TAWCROOT_RV_RESUMED)
-			tawcroot_arch_set_arg(uc, 5, (long)(uintptr_t)target);
-		return rv;
+	if (target && tawcroot_rewind(uc) == TAWCROOT_RV_RESUMED) {
+		tawcroot_arch_set_arg(uc, 5, (long)(uintptr_t)target);
+		return TAWCROOT_RV_RESUMED;
 	}
-	uintptr_t sa = tawcroot_handoff_scratch_addr(uc, sizeof spill);
-	spill.pack.p = sa;
-	spill.pack.n = sizeof spill.mask;
-	a[5] = (long)(sa + offsetof(__typeof__(spill), pack));
-	return tawcroot_handoff(uc, args->nr, a, TAWC_HANDOFF_POST_NONE,
-				&spill, sizeof spill);
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0) return TAWC_EINTR;
+	struct { uint64_t mask; struct sigset_pack pack; } *sp = h.scratch;
+	sp->mask = m;
+	sp->pack.p = pk.p ? (uint64_t)(uintptr_t)&sp->mask : 0;
+	sp->pack.n = sizeof sp->mask;
+	a[5] = (long)(uintptr_t)&sp->pack;
+	return tawcroot_handoff_commit(uc, &h, args->nr, a,
+				       TAWC_HANDOFF_POST_NONE, sizeof *sp);
 }
 
 static long handle_ppoll(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -173,9 +190,11 @@ static long handle_packed(const tawcroot_syscall_args *args, ucontext_t *uc)
 
 void tawcroot_wait_register(void)
 {
+	table_writable(1);
 	g_masks[0].pack.p = 0;
 	g_masks[0].pack.n = sizeof g_masks[0].mask;
 	g_masks[0].ready = 1;
+	table_writable(0);
 	uintptr_t lo = (uintptr_t)&g_masks[0];
 	uintptr_t hi = (uintptr_t)&g_masks[N_MASKS];
 	static const struct { int nr, arg; tawcroot_handler_fn fn; } T[] = {

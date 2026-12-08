@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define TAWCROOT_EXEC_STATE_MAGIC   0x4358454Cu  /* 'LEXC' */
-#define TAWCROOT_EXEC_STATE_VERSION 10
+#define TAWCROOT_EXEC_STATE_VERSION 11
 /* Must hold the whole bind and /dev/shm tables (TAWCROOT_MAX_BINDS,
  * TAWCROOT_SHM_MAX; asserted in exec_handler.c). */
 #define TAWCROOT_EXEC_STATE_MAX_BINDS 32
@@ -60,6 +60,10 @@ typedef struct {
 	uint32_t      has_identity;
 	tawc_identity identity;
 	uint64_t      sigmask;   /* guest blocked mask, SIGSYS = shadow bit */
+	/* IPC namespace key and broker connection (ipc.h); -1: none. */
+	uint64_t      ipc_key_dev, ipc_key_ino;
+	int32_t       ipc_fd;
+	int32_t       pad_;
 } tawcroot_exec_state_header;
 
 /* Result of unpacking. Pointers reference the caller's buffer
@@ -89,6 +93,8 @@ typedef struct {
 	int           has_identity;
 	tawc_identity identity;      /* valid iff has_identity */
 	uint64_t      sigmask;
+	uint64_t      ipc_key_dev, ipc_key_ino;
+	int           ipc_fd;
 } tawcroot_exec_state;
 
 /* Writer inputs beyond the strings; NULL/0 = absent. */
@@ -106,6 +112,8 @@ typedef struct {
 	const int         *shm_fd;          /* size n_shm */
 	const tawc_identity *identity;      /* may be NULL */
 	uint64_t           sigmask;
+	uint64_t           ipc_key_dev, ipc_key_ino;
+	int                ipc_fd;           /* -1: none */
 } tawcroot_exec_state_extras;
 
 /* ---- Writer ----

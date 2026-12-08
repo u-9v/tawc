@@ -81,31 +81,31 @@ static const struct ioctl_cmd *find_cmd(unsigned int cmd)
 	return 0;
 }
 
-/* TCSETSW2/TCSETSF2 wait for the tty's output to drain, so they run as
- * handoffs (resume.h); the EACCES fallback to the legacy cmd waits too
- * and is chained from the post phase. */
-static int is_drain_cmd(unsigned int cmd)
-{
-	return cmd == 0x402C542CU || cmd == 0x402C542DU;
-}
-
-static long tcsets2_post(ucontext_t *uc, long rv, const long args[6],
-			 void *scratch, size_t len)
+/* The termios2 sets run as handoffs (resume.h): the drain variants
+ * wait for the tty's output, and every set from a background job must
+ * meet SIGTTOU, which the handler's blocked mask would let through. The
+ * EACCES fallback to the legacy cmd is chained from the post phase. */
+static long tcsets2_post(ucontext_t *uc, long rv,
+			 const tawcroot_syscall_args *orig, void *scratch,
+			 size_t len)
 {
 	(void)scratch;
 	(void)len;
-	const struct ioctl_cmd *c = find_cmd((unsigned int)args[1]);
-	if (rv != TAWC_EACCES || !c) return rv;
+	const struct ioctl_cmd *c = find_cmd((unsigned int)orig->b);
+	if (rv != TAWC_EACCES || !c || c->kind != TERMIOS2_SET) return rv;
 	unsigned char buf[TAWC_KERN_TERMIOS_SIZE];
 	if (tawc_copy_from_guest(buf, sizeof buf,
-				 (const void *)(uintptr_t)args[2]) < 0)
+				 (const void *)(uintptr_t)orig->c) < 0)
 		return TAWC_EFAULT;
-	const long a[6] = {
-		args[0], (long)c->legacy,
-		(long)tawcroot_handoff_scratch_addr(uc, sizeof buf), 0, 0, 0,
-	};
-	return tawcroot_handoff(uc, TAWC_SYS_ioctl, a, TAWC_HANDOFF_POST_NONE,
-				buf, sizeof buf);
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0)
+		return TAWC_RAW(TAWC_SYS_ioctl, orig->a, (long)c->legacy,
+				(long)buf, 0, 0, 0);
+	__builtin_memcpy(h.scratch, buf, sizeof buf);
+	const long a[6] = { orig->a, (long)c->legacy,
+			    (long)(uintptr_t)h.scratch, 0, 0, 0 };
+	return tawcroot_handoff_commit(uc, &h, TAWC_SYS_ioctl, a,
+				       TAWC_HANDOFF_POST_NONE, sizeof buf);
 }
 
 static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -114,7 +114,8 @@ static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 	unsigned int cmd = (unsigned int)args->b;
 	long arg = args->c;
 
-	if (is_drain_cmd(cmd)) {
+	const struct ioctl_cmd *ent = find_cmd(cmd);
+	if (ent && ent->kind == TERMIOS2_SET) {
 		const long a[6] = { args->a, args->b, args->c,
 				    args->d, args->e, args->f };
 		long h = tawcroot_handoff(uc, TAWC_SYS_ioctl, a,

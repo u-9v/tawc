@@ -22,6 +22,7 @@
 #include "syscalls_fs.h"
 #include "syscalls_socket.h"
 #include "syscalls_wait.h"
+#include "ipc.h"
 #include "sysnr.h"
 
 static tawcroot_handler_fn g_dispatch[TAWCROOT_DISPATCH_MAX];
@@ -96,7 +97,8 @@ void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k)
 void tawcroot_dispatch_trap_if_outside(int nr, int arg, uintptr_t lo,
 				       uintptr_t hi)
 {
-	if (lo == 0 || hi <= lo || ((uint64_t)lo >> 32) != ((uint64_t)hi >> 32))
+	if (lo == 0 || hi <= lo ||
+	    ((uint64_t)lo >> 32) != ((uint64_t)(hi - 1) >> 32))
 		die("bad trap range for", nr, 72);
 	add_pred(nr, (tawcroot_trap_pred){
 			     .op = TAWC_TRAP_ARG_NONNULL_OUTSIDE,
@@ -129,6 +131,7 @@ void tawcroot_dispatch_init(void)
 	tawcroot_socket_register();
 	tawcroot_chroot_register();
 	tawcroot_wait_register();
+	tawcroot_ipc_register();
 
 	/* close traps only at or above the reserved floor (fdtab.h): the
 	 * closefrom loops of fork+exec callers stay off the handler, and

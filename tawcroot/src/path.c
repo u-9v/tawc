@@ -548,12 +548,12 @@ long tawcroot_open_in_view(const char *guest_path)
 		base = r.base_fd;
 		p = suffix;
 	}
-	/* Like the kernel's may_open for MAY_EXEC: a FIFO or socket is
-	 * EACCES before any open, which for a FIFO would wait for a
-	 * writer inside the handler. */
+	/* execve takes regular files only: anything else but a directory
+	 * (EISDIR, which callers map) is EACCES before any open, which for
+	 * a FIFO or a tty could wait inside the handler. */
 	struct stat st;
 	if (TAWC_RAW(TAWC_SYS_fstatat, base, (long)p, (long)&st, 0, 0, 0) == 0 &&
-	    (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)))
+	    !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
 		return TAWC_EACCES;
 	return tawc_openat(base, p, O_RDONLY | O_CLOEXEC, 0);
 }

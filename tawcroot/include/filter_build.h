@@ -13,8 +13,8 @@
  * low 32 bits of args[arg] are >= k (GE), == k (EQ) or have every bit
  * of k clear (BITS_CLEAR), or when the full 64-bit args[arg] is
  * non-NULL and outside [lo, hi)
- * (NONNULL_OUTSIDE: a guest pointer that isn't one of ours). lo and hi
- * must share their high 32 bits and lo must be non-zero. */
+ * (NONNULL_OUTSIDE: a guest pointer that isn't one of ours). lo and
+ * hi - 1 must share their high 32 bits and lo must be non-zero. */
 enum {
 	TAWC_TRAP_ARG_GE = 1,
 	TAWC_TRAP_ARG_EQ,

@@ -377,3 +377,17 @@ long tawcroot_dispatch_call(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (!rescue_wanted(rv)) return rv;
 	return rescue_run(fn, args, uc, rescue_needs_leaf(args->nr), rv);
 }
+
+int tawcroot_rescue_active(void)
+{
+	return slot_find() >= 0;
+}
+
+long tawcroot_rescue_retry(const tawcroot_syscall_args *orig,
+			   ucontext_t *uc, long rv)
+{
+	if (!rescue_wanted(rv) || slot_find() >= 0) return rv;
+	tawcroot_handler_fn fn = tawcroot_dispatch_get((int)orig->nr);
+	if (!fn) return rv;
+	return rescue_run(fn, orig, uc, rescue_needs_leaf(orig->nr), rv);
+}

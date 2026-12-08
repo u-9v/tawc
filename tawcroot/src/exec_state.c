@@ -33,6 +33,7 @@ void tawcroot_exec_state_init(tawcroot_exec_state_header *h)
 	h->magic   = TAWCROOT_EXEC_STATE_MAGIC;
 	h->version = TAWCROOT_EXEC_STATE_VERSION;
 	h->exec_fd = -1;
+	h->ipc_fd  = -1;
 }
 
 long tawcroot_exec_state_begin(void *buf, size_t cap, size_t *len,
@@ -120,6 +121,9 @@ long tawcroot_exec_state_put_extras(tawcroot_exec_state_header *h,
 			h->identity     = *ex->identity;
 		}
 		h->sigmask = ex->sigmask;
+		h->ipc_key_dev = ex->ipc_key_dev;
+		h->ipc_key_ino = ex->ipc_key_ino;
+		h->ipc_fd = ex->ipc_fd;
 	}
 	if (r < 0) return r;
 	h->string_bytes = (uint32_t)(*len - HDR);
@@ -233,6 +237,9 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	out->has_identity = h->has_identity ? 1 : 0;
 	if (h->has_identity) out->identity = h->identity;
 	out->sigmask = h->sigmask;
+	out->ipc_key_dev = h->ipc_key_dev;
+	out->ipc_key_ino = h->ipc_key_ino;
+	out->ipc_fd = h->ipc_fd >= 0 ? h->ipc_fd : -1;
 	return 0;
 }
 

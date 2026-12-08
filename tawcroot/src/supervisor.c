@@ -3,11 +3,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/stat.h>
+
 #include "dispatch.h"
 #include "fdtab.h"
 #include "filter.h"
 #include "handler.h"
 #include "io.h"
+#include "ipc.h"
 #include "linkstore.h"
 #include "path.h"
 #include "raw_sys.h"
@@ -225,6 +228,15 @@ void tawcroot_rootfs_init(const char *rootfs,
 		.n_shm            = 0,
 	};
 	tawcroot_supervisor_init(&sa);
+
+	/* The rootfs names this session's IPC namespace (ipc.h), for good:
+	 * a guest chroot doesn't change it. */
+	{
+		struct stat rst;
+		if (TAWC_RAW(TAWC_SYS_fstat, tawcroot_rootfs_fd, (long)&rst, 0,
+			     0, 0, 0) == 0)
+			tawcroot_ipc_set_key(rst.st_dev, rst.st_ino);
+	}
 
 	/* Age-gated stray-temp sweep — top-level entry only (--exec-child
 	 * runs per guest exec, and guests from OTHER sessions may still

@@ -21,9 +21,6 @@
 typedef struct {
 	long nr;
 	long a, b, c, d, e, f;
-	/* Set when only a stacked filter (Android's) trapped this call:
-	 * ours said ALLOW. See handler.c. */
-	int foreign;
 } tawcroot_syscall_args;
 
 #if defined(__aarch64__)

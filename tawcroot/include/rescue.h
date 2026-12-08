@@ -56,3 +56,12 @@ long tawcroot_rescue_open_in_view(const char *guest_path);
  * commit step execveat()s and never comes back (from a vfork child,
  * into memory the parent keeps). A no-op outside a rescue. */
 void tawcroot_rescue_restore(void);
+
+/* True while the calling thread is inside a rescue re-run. */
+int tawcroot_rescue_active(void);
+
+/* For a handoff's post phase: the handed-off call failed `rv`; when that
+ * is -EACCES at virtual euid 0, re-run `orig`'s handler through the
+ * rescue (it then completes in the handler). Otherwise returns rv. */
+long tawcroot_rescue_retry(const tawcroot_syscall_args *orig,
+			   ucontext_t *uc, long rv);

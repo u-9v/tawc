@@ -177,3 +177,24 @@
 #define TAWC_SYS_epoll_pwait2        __NR_epoll_pwait2
 #define TAWC_SYS_rt_sigsuspend       __NR_rt_sigsuspend
 #define TAWC_SYS_io_pgetevents       __NR_io_pgetevents
+
+/* IPC broker (ipc_broker.c, ipc_client.c, syscalls_ipc.c). */
+#define TAWC_SYS_listen              __NR_listen
+#define TAWC_SYS_epoll_ctl           __NR_epoll_ctl
+#define TAWC_SYS_wait4               __NR_wait4
+#define TAWC_SYS_tgkill              __NR_tgkill
+#define TAWC_SYS_msgget              __NR_msgget
+#define TAWC_SYS_msgsnd              __NR_msgsnd
+#define TAWC_SYS_msgrcv              __NR_msgrcv
+#define TAWC_SYS_msgctl              __NR_msgctl
+#define TAWC_SYS_semget              __NR_semget
+#define TAWC_SYS_semop               __NR_semop
+#define TAWC_SYS_semtimedop          __NR_semtimedop
+#define TAWC_SYS_semctl              __NR_semctl
+#define TAWC_SYS_shmget              __NR_shmget
+#define TAWC_SYS_shmat               __NR_shmat
+#define TAWC_SYS_shmdt               __NR_shmdt
+#define TAWC_SYS_shmctl              __NR_shmctl
+#if defined(__x86_64__)
+# define TAWC_SYS_fork               __NR_fork
+#endif

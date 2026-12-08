@@ -16,6 +16,7 @@
 #include "exec_state.h"
 #include "identity.h"
 #include "io.h"
+#include "ipc.h"
 #include "linkstore.h"
 #include "loader_elf.h"
 #include "loader_exec.h"
@@ -531,7 +532,11 @@ static long prepare(struct exec_scratch *s, const char *path,
 		.exec_fd  = fd,
 		.identity = &ident_snap,
 		.sigmask  = sigmask,
+		/* The connection is ours only if we own it (not a vfork
+		 * child of its owner); commit makes it inheritable. */
+		.ipc_fd   = tawcroot_ipc_conn_fd(),
 	};
+	tawcroot_ipc_get_key(&extras.ipc_key_dev, &extras.ipc_key_ino);
 
 	/* One consistent copy: a chroot racing on another thread must not
 	 * hand the child a mix of two views. */
@@ -700,9 +705,11 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 	 * ps e) the guest's; the new tawcroot reads the copy in the state. */
 	long er = tawc_fcntl(prep->exec_fd, F_SETFD, 0);
 	if (er == 0) er = tawc_fcntl(prep->mfd, F_SETFD, 0);
+	if (er == 0) tawcroot_ipc_before_exec();
 	if (er == 0)
 		er = tawc_execveat((int)exe_fd, "", new_argv,
 		                   (char *const *)envp, AT_EMPTY_PATH);
+	tawcroot_ipc_exec_failed();
 	tawc_close((int)exe_fd);
 	prep_release(prep);
 	return er;

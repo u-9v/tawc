@@ -108,3 +108,15 @@ static inline void tawcroot_arch_frame_restore(ucontext_t *uc,
 	uc->uc_mcontext.pc = in[32];
 	uc->uc_mcontext.pstate = in[33];
 }
+
+/* The handoff token's register: x9, which the trampoline doesn't use
+ * (saved and restored with the frame). */
+static inline void tawcroot_arch_set_handoff_reg(ucontext_t *uc, uint64_t v)
+{
+	uc->uc_mcontext.regs[9] = v;
+}
+
+static inline uint64_t tawcroot_arch_handoff_reg(const ucontext_t *uc)
+{
+	return uc->uc_mcontext.regs[9];
+}

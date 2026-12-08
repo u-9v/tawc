@@ -50,6 +50,10 @@
 #define TAWC_EADDRINUSE    (-98)
 #define TAWC_ENOTCONN      (-107)
 #define TAWC_ECONNREFUSED  (-111)
+#define TAWC_ESRCH         (-3)
+#define TAWC_ENOMSG        (-42)
+#define TAWC_EIDRM         (-43)
+#define TAWC_ECONNRESET    (-104)
 
 /* Compile-time guard against the previous positive-valued convention
  * silently coming back. If a future edit defines `TAWC_EINVAL` as `22`,

@@ -25,6 +25,7 @@
 #include "path_scratch.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
+#include "rescue.h"
 #include "resume.h"
 #include "rescue.h"
 #include "shm.h"
@@ -331,6 +332,9 @@ static int open_may_block(int fd, const char *p, int flags)
 	if (TAWC_RAW(TAWC_SYS_fstatat, fd, (long)p, (long)&st,
 		     (flags & O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0, 0, 0) != 0)
 		return 0;
+	/* Memory devices (null, zero, random, ...) never wait. */
+	if (S_ISCHR(st.st_mode) && ((st.st_rdev >> 8) & 0xfff) == 1)
+		return 0;
 	return S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode);
 }
 
@@ -339,35 +343,37 @@ struct open_scratch {
 	char     path[TAWCROOT_HANDOFF_SCRATCH_MAX - sizeof(uint32_t)];
 };
 
-static long open_post(ucontext_t *uc, long rv, const long args[6],
-		      void *scratch, size_t len)
+static long open_post(ucontext_t *uc, long rv,
+		      const tawcroot_syscall_args *orig, void *scratch,
+		      size_t len)
 {
-	(void)uc;
-	(void)args;
 	const struct open_scratch *sc = scratch;
+	if (rv == TAWC_EACCES) return tawcroot_rescue_retry(orig, uc, rv);
 	if (len >= sizeof sc->erofs_creat_retry && sc->erofs_creat_retry &&
 	    rv == TAWC_ENOENT)
 		return TAWC_EROFS;
 	return rv;
 }
 
-/* Hand the open off (resume.h); 0 when it doesn't fit. */
+/* Hand the open off (resume.h); 0 when it doesn't fit or there is no
+ * slot, and the open completes in the handler. */
 static long open_handoff(ucontext_t *uc, const struct fs_path *t,
-			 const char *p, int flags, int mode, int erofs_retry,
-			 struct open_scratch *sc)
+			 const char *p, int flags, int mode, int erofs_retry)
 {
 	size_t n = 0;
 	while (p[n]) n++;
-	if (n >= sizeof sc->path) return 0;
+	if (n >= sizeof(((struct open_scratch *)0)->path)) return 0;
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0) return 0;
+	struct open_scratch *sc = h.scratch;
 	sc->erofs_creat_retry = (uint32_t)erofs_retry;
 	for (size_t i = 0; i <= n; i++) sc->path[i] = p[i];
-	size_t len = offsetof(struct open_scratch, path) + n + 1;
-	uintptr_t sa = tawcroot_handoff_scratch_addr(uc, len);
-	const long a[6] = { t->fd, (long)(sa + offsetof(struct open_scratch,
-							path)),
-			    flags, mode, 0, 0 };
-	return tawcroot_handoff(uc, TAWC_SYS_openat, a,
-				TAWC_HANDOFF_POST_OPEN, sc, len);
+	const long a[6] = { t->fd, (long)(uintptr_t)sc->path, flags, mode,
+			    0, 0 };
+	return tawcroot_handoff_commit(uc, &h, TAWC_SYS_openat, a,
+				       TAWC_HANDOFF_POST_OPEN,
+				       offsetof(struct open_scratch, path) +
+					       n + 1);
 }
 
 static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -460,13 +466,9 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		if (ofd != TAWC_ENOENT) return ofd;
 	}
 
-	/* Blocking opens wait in guest context. The scratch area reuses
-	 * buf[2]: translation is done with it. */
+	/* Blocking opens wait in guest context. */
 	if (open_may_block(t.fd, p, flags)) {
-		_Static_assert(sizeof(struct open_scratch) <=
-			       TAWCROOT_PATH_SCRATCH_SIZE, "open scratch");
-		long h = open_handoff(uc, &t, p, flags, mode, erofs_creat_retry,
-				      (struct open_scratch *)scratch->buf[2]);
+		long h = open_handoff(uc, &t, p, flags, mode, erofs_creat_retry);
 		if (h != 0) return h;
 	}
 

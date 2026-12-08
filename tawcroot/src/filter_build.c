@@ -183,7 +183,7 @@ long tawcroot_build_filter(struct sock_filter *prog, size_t prog_cap,
 			if (p->arg > 5) return TAWC_EINVAL;
 			if (p->op == TAWC_TRAP_ARG_NONNULL_OUTSIDE &&
 			    (p->lo == 0 || p->hi <= p->lo ||
-			     (p->lo >> 32) != (p->hi >> 32)))
+			     (p->lo >> 32) != ((p->hi - 1) >> 32)))
 				return TAWC_EINVAL;
 		}
 	}

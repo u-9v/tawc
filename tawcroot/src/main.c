@@ -36,6 +36,7 @@
 #include "errno_neg.h"
 #include "exec_handler.h"
 #include "io.h"
+#include "ipc.h"
 #include "loader_exec.h"
 #include "path.h"
 #include "proctitle.h"
@@ -128,6 +129,7 @@ static __attribute__((noreturn)) void usage(int code)
 enum tawcroot_entry {
 	ENTRY_PROD,             /* production: -r ROOTFS [-b ...] -- CMD     */
 	ENTRY_EXEC_CHILD,       /* --exec-child <fd> (same-process re-exec)  */
+	ENTRY_IPC_BROKER,       /* --ipc-broker <fd> (ipc.h)                 */
 #ifdef TAWCROOT_TESTHOST
 	ENTRY_EXEC_VIA_HANDLER, /* --exec-via-handler PATH ARGS (handler dx) */
 	ENTRY_TESTHOST,         /* smoke driver / phase suites               */
@@ -144,6 +146,10 @@ static enum tawcroot_entry classify_entry(int argc, char **argv)
 		return ENTRY_USAGE_ERROR;
 #endif
 	}
+
+	if (tawc_streq(argv[1], "--ipc-broker") && argc >= 3 &&
+	    parse_fd(argv[2]) >= 0)
+		return ENTRY_IPC_BROKER;
 
 	if (tawc_streq(argv[1], "--exec-child")) {
 		if (argc >= 3 && parse_fd(argv[2]) >= 0) return ENTRY_EXEC_CHILD;
@@ -228,7 +234,9 @@ void tawcroot_main(int argc, char **argv)
 
 	enum tawcroot_entry entry = classify_entry(argc, argv);
 
-	if (entry != ENTRY_EXEC_CHILD) {
+	/* The broker is reparented on purpose (ipc_client.c spawns it
+	 * through a dying middle child): no parent binding. */
+	if (entry != ENTRY_EXEC_CHILD && entry != ENTRY_IPC_BROKER) {
 		bind_top_level_to_parent();
 		reset_android_sighup();
 	}
@@ -240,6 +248,9 @@ void tawcroot_main(int argc, char **argv)
 		case ENTRY_EXEC_CHILD:
 			capture_host_auxv(argc, argv);
 			tawcroot_loader_exec_child((int)parse_fd(argv[2]));
+
+		case ENTRY_IPC_BROKER:
+			tawcroot_ipc_broker_main((int)parse_fd(argv[2]));
 
 #ifdef TAWCROOT_TESTHOST
 		case ENTRY_EXEC_VIA_HANDLER: {

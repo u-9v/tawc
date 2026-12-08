@@ -108,8 +108,8 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 	 * to: -ENOSYS, which callers handle as "fall back". That also
 	 * covers a rewound call Android traps (no loop) and unregistered
 	 * numbers; see dispatch.h. */
-	args.foreign = info->si_errno != (int)TAWCROOT_TRAP_DATA;
-	long rv = args.foreign ? TAWC_ENOSYS : tawcroot_dispatch_call(&args, uc);
+	int foreign = info->si_errno != (int)TAWCROOT_TRAP_DATA;
+	long rv = foreign ? TAWC_ENOSYS : tawcroot_dispatch_call(&args, uc);
 #ifdef TAWCROOT_TRACE
 	{
 		/* Build the trace line into a stack buffer and emit in one
