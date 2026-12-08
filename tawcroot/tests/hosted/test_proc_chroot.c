@@ -144,6 +144,16 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 	{ "/proc/version",                   TAWCROOT_PROC_SHADOW_VERSION },
 	{ "/proc/uptime",                    TAWCROOT_PROC_SHADOW_UPTIME },
 	{ "/proc/loadavg",                   TAWCROOT_PROC_SHADOW_LOADAVG },
+	{ "/proc/sysvipc/msg",               TAWCROOT_PROC_SHADOW_SYSVIPC_MSG },
+	{ "/proc/sysvipc/sem",               TAWCROOT_PROC_SHADOW_SYSVIPC_SEM },
+	{ "/proc/sysvipc/shm",               TAWCROOT_PROC_SHADOW_SYSVIPC_SHM },
+	{ "/proc/sys/kernel/msgmax",         TAWCROOT_PROC_SHADOW_MSGMAX },
+	{ "/proc/sys/kernel/msgmnb",         TAWCROOT_PROC_SHADOW_MSGMNB },
+	{ "/proc/sys/kernel/msgmni",         TAWCROOT_PROC_SHADOW_MSGMNI },
+	{ "/proc/sys/kernel/sem",            TAWCROOT_PROC_SHADOW_SEM },
+	{ "/proc/sys/kernel/shmmax",         TAWCROOT_PROC_SHADOW_SHMMAX },
+	{ "/proc/sys/kernel/shmall",         TAWCROOT_PROC_SHADOW_SHMALL },
+	{ "/proc/sys/kernel/shmmni",         TAWCROOT_PROC_SHADOW_SHMMNI },
 };
 #define N_SHADOW_PATHS ((int)(sizeof shadow_paths / sizeof shadow_paths[0]))
 

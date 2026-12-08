@@ -8,12 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "hosted.h"
 #include "../integration/rootfs_helpers.h"
 
 #include "dispatch.h"
 #include "fdtab.h"
+#include "ipc.h"
 #include "linkstore.h"
 #include "path.h"
 #include "rescue.h"
@@ -94,6 +96,13 @@ void th_view_setup_impl(TestCtx *test_ctx, th_view *v, const char *tag)
 	/* supervisor_init steps 1-3 + 6, hosted edition. */
 	long rfd = open(v->root, O_PATH | O_DIRECTORY | O_CLOEXEC);
 	test_true(rfd >= 0);
+	/* SysV IPC: this view's own broker namespace, started from the
+	 * production binary. */
+	struct stat rst;
+	test_int_eq(fstat((int)rfd, &rst), 0);
+	tawcroot_ipc_set_key(rst.st_dev, rst.st_ino);
+	snprintf(tawcroot_self_host_path, sizeof tawcroot_self_host_path, "%s",
+		 TAWCROOT_PROD_BIN);
 	long resv = tawcroot_fd_reserve((int)rfd);
 	test_true(resv >= TAWCROOT_RESERVED_FD_BASE);
 	tawcroot_rootfs_fd = (int)resv;
@@ -126,6 +135,9 @@ void th_view_teardown_impl(TestCtx *test_ctx, th_view *v)
 {
 	tawcroot_test_raw_hook = NULL;
 	tawcroot_no_statx = 0;
+	/* The broker connection and wake fds are reserved fds: let the
+	 * IPC client forget them (as a fork child would) first. */
+	tawcroot_ipc_after_fork();
 
 	/* Snapshot the bind count before clearing so the bind src trees
 	 * can be removed below. Close every fd the view reserved (rootfs +

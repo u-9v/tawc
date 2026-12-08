@@ -232,13 +232,18 @@ static long new_socket(void)
 
 /* Fork twice (the middle one with no exit signal, so the guest never
  * sees a SIGCHLD for it) and exec the broker on `lfd` in its own
- * session. */
-static void spawn_broker(int lfd)
+ * session. 0, or -ENOSYS when the broker can't be started: the middle
+ * child learns whether the exec happened from a CLOEXEC pipe and
+ * reports it as its exit status. */
+static long spawn_broker(int lfd)
 {
 	long pid = TAWC_RAW(TAWC_SYS_clone, 0, 0, 0, 0, 0, 0);
-	if (pid < 0) return;
+	if (pid < 0) return TAWC_ENOSYS;
 	if (pid == 0) {
 		(void)tawc_setsid();
+		int p[2];
+		if (TAWC_RAW(TAWC_SYS_pipe2, (long)p, C_CLOEXEC, 0, 0, 0, 0) < 0)
+			tawc_exit_group(1);
 		long g = TAWC_RAW(TAWC_SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0,
 				  0);
 		if (g == 0) {
@@ -251,10 +256,17 @@ static void spawn_broker(int lfd)
 			const char *envp[] = { 0 };
 			TAWC_RAW(TAWC_SYS_execve, (long)tawcroot_self_host_path,
 				 (long)argv, (long)envp, 0, 0, 0);
+			(void)tawc_write(p[1], "x", 1);
+			tawc_exit_group(127);
 		}
-		tawc_exit_group(0);
+		tawc_close(p[1]);
+		char c;
+		long n = g < 0 ? 1 : tawc_read(p[0], &c, 1);
+		tawc_exit_group(n == 0 ? 0 : 1);
 	}
-	(void)TAWC_RAW(TAWC_SYS_wait4, pid, 0, C_WCLONE, 0, 0, 0);
+	int status = 0;
+	long w = TAWC_RAW(TAWC_SYS_wait4, pid, (long)&status, C_WCLONE, 0, 0, 0);
+	return w == pid && status == 0 ? 0 : TAWC_ENOSYS;
 }
 
 /* A connected, greeted socket, starting the broker when nobody serves
@@ -276,8 +288,12 @@ static long open_conn(void)
 						 0, 0);
 			if (r == 0) r = TAWC_RAW(TAWC_SYS_connect, fd, (long)&sa,
 						 sl, 0, 0, 0);
-			if (r == 0) spawn_broker((int)lfd);
+			if (r == 0) r = spawn_broker((int)lfd);
 			tawc_close((int)lfd);
+			if (r == TAWC_ENOSYS) {
+				tawc_close((int)fd);
+				return r;
+			}
 			if (r == TAWC_EADDRINUSE) {
 				tawc_close((int)fd);
 				continue;

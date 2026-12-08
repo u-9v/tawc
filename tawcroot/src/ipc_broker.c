@@ -1131,6 +1131,109 @@ static long shmctl_(const struct caller *cl, const struct ipc_req *rq,
 	return TAWC_EINVAL;
 }
 
+/* ---------- /proc/sysvipc ---------- */
+
+struct txt { char *b; size_t n, cap; };
+
+static void t_str(struct txt *t, const char *s)
+{
+	while (*s && t->n < t->cap) t->b[t->n++] = *s++;
+}
+
+/* `v` right-aligned in `w` columns, base 10 or 8. */
+static void t_num(struct txt *t, unsigned long long v, int neg, int w,
+		  int base)
+{
+	char d[24];
+	int n = 0;
+	do { d[n++] = (char)('0' + v % (unsigned)base); v /= (unsigned)base; }
+	while (v);
+	if (neg) d[n++] = '-';
+	for (int i = n; i < w; i++) t_str(t, " ");
+	while (n--) { char c[2] = { d[n], 0 }; t_str(t, c); }
+}
+
+static void t_dec(struct txt *t, long long v, int w)
+{
+	t_num(t, v < 0 ? (unsigned long long)-v : (unsigned long long)v,
+	      v < 0, w, 10);
+}
+
+/* ipc/msg.c sysvipc_msg_proc_show and friends. */
+static long proc_list(long kind, char *out, size_t cap, size_t *out_len)
+{
+	struct txt t = { out, 0, cap };
+	if (kind == 0) {
+		t_str(&t, "       key      msqid perms      cbytes       qnum "
+			  "lspid lrpid   uid   gid  cuid  cgid      stime      "
+			  "rtime      ctime\n");
+		for (int i = 0; i < IPC_MNI; i++) {
+			struct msq *q = &g_msq[i];
+			if (!q->used) continue;
+			t_dec(&t, q->perm.key, 10); t_str(&t, " ");
+			t_dec(&t, make_id(i, q->perm.seq), 10); t_str(&t, "  ");
+			t_num(&t, q->perm.mode & 0777, 0, 4, 8); t_str(&t, "  ");
+			t_dec(&t, (long long)q->cbytes, 10); t_str(&t, " ");
+			t_dec(&t, (long long)q->qnum, 10); t_str(&t, " ");
+			t_dec(&t, q->lspid, 5); t_str(&t, " ");
+			t_dec(&t, q->lrpid, 5); t_str(&t, " ");
+			t_dec(&t, q->perm.uid, 5); t_str(&t, " ");
+			t_dec(&t, q->perm.gid, 5); t_str(&t, " ");
+			t_dec(&t, q->perm.cuid, 5); t_str(&t, " ");
+			t_dec(&t, q->perm.cgid, 5); t_str(&t, " ");
+			t_dec(&t, q->stime, 10); t_str(&t, " ");
+			t_dec(&t, q->rtime, 10); t_str(&t, " ");
+			t_dec(&t, q->ctime, 10); t_str(&t, "\n");
+		}
+	} else if (kind == 1) {
+		t_str(&t, "       key      semid perms      nsems   uid   gid  "
+			  "cuid  cgid      otime      ctime\n");
+		for (int i = 0; i < IPC_MNI; i++) {
+			struct semset *ss = &g_sem[i];
+			if (!ss->used) continue;
+			t_dec(&t, ss->perm.key, 10); t_str(&t, " ");
+			t_dec(&t, make_id(i, ss->perm.seq), 10); t_str(&t, "  ");
+			t_num(&t, ss->perm.mode & 0777, 0, 4, 8); t_str(&t, " ");
+			t_dec(&t, ss->nsems, 10); t_str(&t, " ");
+			t_dec(&t, ss->perm.uid, 5); t_str(&t, " ");
+			t_dec(&t, ss->perm.gid, 5); t_str(&t, " ");
+			t_dec(&t, ss->perm.cuid, 5); t_str(&t, " ");
+			t_dec(&t, ss->perm.cgid, 5); t_str(&t, " ");
+			t_dec(&t, ss->otime, 10); t_str(&t, " ");
+			t_dec(&t, ss->ctime, 10); t_str(&t, "\n");
+		}
+	} else if (kind == 2) {
+		t_str(&t, "       key      shmid perms                  size  cpid"
+			  "  lpid nattch   uid   gid  cuid  cgid      atime      "
+			  "dtime      ctime                   rss                  "
+			  "swap\n");
+		for (int i = 0; i < IPC_SHMMNI; i++) {
+			struct shmseg *sg = &g_shm[i];
+			if (!sg->used) continue;
+			t_dec(&t, sg->perm.key, 10); t_str(&t, " ");
+			t_dec(&t, make_id(i, sg->perm.seq), 10); t_str(&t, "  ");
+			t_num(&t, sg->perm.mode, 0, 4, 8); t_str(&t, " ");
+			t_dec(&t, (long long)sg->size, 21); t_str(&t, " ");
+			t_dec(&t, sg->cpid, 5); t_str(&t, " ");
+			t_dec(&t, sg->lpid, 5); t_str(&t, "  ");
+			t_dec(&t, (long long)sg->nattch, 5); t_str(&t, " ");
+			t_dec(&t, sg->perm.uid, 5); t_str(&t, " ");
+			t_dec(&t, sg->perm.gid, 5); t_str(&t, " ");
+			t_dec(&t, sg->perm.cuid, 5); t_str(&t, " ");
+			t_dec(&t, sg->perm.cgid, 5); t_str(&t, " ");
+			t_dec(&t, sg->atime, 10); t_str(&t, " ");
+			t_dec(&t, sg->dtime, 10); t_str(&t, " ");
+			t_dec(&t, sg->ctime, 10); t_str(&t, " ");
+			t_dec(&t, (long long)sg->size, 21); t_str(&t, " ");
+			t_dec(&t, 0, 21); t_str(&t, "\n");
+		}
+	} else {
+		return TAWC_EINVAL;
+	}
+	*out_len = t.n;
+	return 0;
+}
+
 /* ---------- process exit ---------- */
 
 static void proc_exit(struct proc *p)
@@ -1230,6 +1333,8 @@ static long dispatch(struct conn *c, const struct ipc_req *rq,
 		return shmctl_(&cl, rq, data, out, out_len);
 	case IPC_OP_SHM_INHERIT:
 		return shm_inherit(&cl, rq, data);
+	case IPC_OP_PROC_LIST:
+		return proc_list(rq->a[0], out, IPC_MAX_PAYLOAD, out_len);
 	}
 	return TAWC_ENOSYS;
 }

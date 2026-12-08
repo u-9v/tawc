@@ -36,7 +36,17 @@ struct statx;
 #define TAWCROOT_PROC_SHADOW_VERSION     6  /* /proc/version */
 #define TAWCROOT_PROC_SHADOW_UPTIME      7  /* /proc/uptime */
 #define TAWCROOT_PROC_SHADOW_LOADAVG     8  /* /proc/loadavg */
-#define TAWCROOT_PROC_SHADOW_KIND_MAX    8
+#define TAWCROOT_PROC_SHADOW_SYSVIPC_MSG 9  /* /proc/sysvipc/msg (ipc.h) */
+#define TAWCROOT_PROC_SHADOW_SYSVIPC_SEM 10
+#define TAWCROOT_PROC_SHADOW_SYSVIPC_SHM 11
+#define TAWCROOT_PROC_SHADOW_MSGMAX      12 /* /proc/sys/kernel/msgmax */
+#define TAWCROOT_PROC_SHADOW_MSGMNB      13
+#define TAWCROOT_PROC_SHADOW_MSGMNI      14
+#define TAWCROOT_PROC_SHADOW_SEM         15
+#define TAWCROOT_PROC_SHADOW_SHMMAX      16
+#define TAWCROOT_PROC_SHADOW_SHMALL      17
+#define TAWCROOT_PROC_SHADOW_SHMMNI      18
+#define TAWCROOT_PROC_SHADOW_KIND_MAX    18
 int tawcroot_proc_shadow_classify(const char *path);
 
 /* Synthesize the shadow fd for a classified kind. Returns the new fd or

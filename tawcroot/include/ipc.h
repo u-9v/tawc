@@ -83,10 +83,12 @@ struct ipc_rep {
 	int64_t  v[2];
 };
 
-/* The abstract socket name: "\0tawcroot-ipc-<uid>-<dev>-<ino>" of the
- * top-level rootfs dir. The client refuses guest binds and connects
- * with this prefix. */
-#define IPC_SOCK_PREFIX "tawcroot-ipc-"
+/* The abstract socket name: "\0tawcroot-ipc<N>-<uid>-<dev>-<ino>" of
+ * the top-level rootfs dir, N the protocol version: bump it whenever
+ * the protocol changes, so builds that differ (an app update during a
+ * session) never share a broker. The client refuses guest binds and
+ * connects with this prefix. */
+#define IPC_SOCK_PREFIX "tawcroot-ipc1-"
 
 /* ---- broker (ipc_broker.c) ---- */
 
