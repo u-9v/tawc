@@ -15,11 +15,17 @@ load nr (offset 0)
 x86_64: nr >= 0x40000000 (x32 ABI): ERRNO(ENOSYS)
 binary search over the sorted trap set (JGE + JA per level,
   linear JEQ scan of <= 4 at the leaves); not found: ALLOW
-found: predicates, if any (low word of args[i] >= k / == k); none
-  holds: ALLOW
-tail: instruction_pointer == &tawcroot_raw_syscall_ret (both 32-bit
-  halves, offsets 8 and 12): ALLOW, else TRAP
+found: predicates, if any; none holds: ALLOW
+tail: instruction_pointer == &tawcroot_raw_syscall_ret or
+  &tawcroot_handoff_ret (both 32-bit halves, offsets 8 and 12): ALLOW,
+  else TRAP | TAWCROOT_TRAP_DATA
 ```
+
+Predicate kinds (`filter_build.h`): the low word of `args[i]` `>= k`,
+`== k`, or with every bit of `k` clear (`BITS_CLEAR`), or the full
+64-bit `args[i]` non-NULL and outside `[lo, hi)` (`NONNULL_OUTSIDE`,
+for "a guest pointer, not one of our tables"). Several predicates on
+one number trap when any holds.
 
 Untrapped numbers reach ALLOW having loaded only `arch` and `nr`. On
 5.11+ kernels that makes them constant-ALLOW in the seccomp action
@@ -33,8 +39,14 @@ large the set grows.
 Predicates today: `close` traps only for fds at or above
 `TAWCROOT_RESERVED_FD_BASE` (the closefrom loops of fork+exec callers
 stay off the handler; fds reserved after install are covered too),
-`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level), and
-`ioctl` only for the commands `handle_ioctl` acts on
+`fcntl` only for such fds or `F_ADD_SEALS`/`F_GET_SEALS` (so lock waits
+run natively), the masked waits (`ppoll`, `pselect6`, `epoll_pwait{,2}`,
+`rt_sigsuspend`, `io_pgetevents`) only for a mask pointer outside the
+SIGSYS-free mask table a rewind points them at (sigsys-handler.md
+§"Blocking calls"; NULL masks, glibc's `poll`/`epoll_wait` on arm64,
+stay untrapped), `clone` only without `CLONE_VM` (fork, not threads;
+ipc-broker.md), `getsockopt` only for option 17 (`SO_PEERCRED`, any
+level), and `ioctl` only for the commands `handle_ioctl` acts on
 (`include/ioctl_cmds.h`: the four termios2 ones and seven netdevice
 gets, compared on the low word like the kernel's `unsigned int cmd`).
 Every other ioctl (GPU, binder, tty) runs natively: on the host an
@@ -70,15 +82,18 @@ Key interactions with Android's filter:
 - Android says ERRNO, we say TRAP → **TRAP wins**. E.g. a guest
   `statx` still reaches tawcroot where the kernel lacks it.
 - Both filters say TRAP for the same syscall → **one SIGSYS**, with
-  `RET_DATA` from the most recently installed filter (ours). No
-  double delivery.
+  `RET_DATA` from the most recently installed filter (ours: equal
+  actions keep the first filter walked, the newest). No double
+  delivery. Our TRAPs carry `TAWCROOT_TRAP_DATA`, which arrives as
+  `si_errno`.
 - We say ALLOW, Android says TRAP → **TRAP wins**. We cannot
   un-TRAP anything a prior filter TRAPs, so **we receive TRAPs for
   syscalls we didn't ask to trap** (the x86_64 legacy numbers bionic
-  never issues, `openat2` on some policies). The handler returns
-  `-ENOSYS` for NULL dispatch entries rather than aborting
-  (sigsys-handler.md §"SIGSYS handler"), and every argument shape of a
-  predicated trap must be handled.
+  never issues, `openat2` on some policies, `epoll_pwait2` on old
+  ones). Such a trap lacks our tag, and Android would trap the same
+  call from our stub too, so the handler answers `-ENOSYS` without
+  dispatching (sigsys-handler.md §"SIGSYS handler"); that also keeps a
+  rewound or handed-off call Android traps from looping.
 - If Android ever KILL_PROCESSes a syscall, we lose — but that's
   true for any sandbox technique on Android and isn't unique to us.
 

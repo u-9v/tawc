@@ -302,7 +302,8 @@ issue them, so `open`, `creat`, `stat`, `lstat`, `access`, `readlink`,
 to their `*at` handlers, and `poll`, `select`, `epoll_wait`,
 `epoll_create`, `pipe`, `eventfd`, `signalfd`, `inotify_init` are
 forwarded to their modern equivalents (mio aborts on an ENOSYS
-`epoll_wait`). This quietly fixes Android's lp64 legacy-syscall gap
+`epoll_wait`); the waiting ones run as handoffs in guest context
+(sigsys-handler.md §"Blocking calls"). This quietly fixes Android's lp64 legacy-syscall gap
 (notes/proot.md §"Why upstream proot doesn't work on Android x86_64").
 aarch64 has none of these numbers.
 
@@ -317,8 +318,13 @@ Everything else passes through.
 `syscalls_socket.c`. `bind`/`connect`/`sendto`/`sendmsg` forward-translate
 a pathname `sun_path` (the kernel resolves it against the host namespace,
 so gpg-agent's `bind(/root/.gnupg/S.gpg-agent)` would otherwise ENOENT);
-`getsockname`/`getpeername`/`accept`/`accept4` reverse-translate the
-returned address. `bind` is `PARENT_CREATE`; the others `FOLLOW` + READ.
+`getsockname`/`getpeername` reverse-translate the returned address
+(`accept4` is untrapped and x86 `accept` a plain handoff, so a peer
+that bound a pathname shows its host spelling, like `recvfrom`).
+Blocking `connect`/`sendto`/`sendmsg` run as handoffs with the
+translated address in the slot (a tier-3 parent fd is kept in the
+`sock_parents` table, since the call runs after the handler returns).
+The abstract names of the IPC broker are refused (ipc-broker.md). `bind` is `PARENT_CREATE`; the others `FOLLOW` + READ.
 Abstract and non-AF_UNIX addresses pass through.
 
 `sun_path` is 108 bytes and the install prefix eats ~45+, so rendering

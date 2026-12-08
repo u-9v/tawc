@@ -7,14 +7,6 @@ maintainer needs to know is *not* kernel-exact, and why.
 
 Real gaps, not deliberate choices. The bigger ones have issue files:
 
-- **Signals vs. blocking syscalls**
-  ([issue](../../issues/tawcroot-blocking-syscalls-and-signals.md),
-  wmww/tawc#27): blocking calls the handler completes itself wait with
-  every signal masked, and `SIGSYS` in the temporary mask of
-  `rt_sigsuspend`/`ppoll`/`pselect6`/`epoll_pwait{,2}`/`io_pgetevents`
-  is not stripped (those calls are untrapped because they are hot), so
-  a guest handler that interrupts such a wait runs with our trap
-  blocked and its first trapped syscall kills the process.
 - **`/dev/shm` names only reach descendants**
   ([issue](../../issues/tawcroot-dev-shm-not-shared.md)); smaller
   `/dev/shm` fidelity gaps are listed in
@@ -24,9 +16,10 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   matches absolute guest paths (after a lexical fold) and dirfd-relative
   ones it can compose, so `cd /proc; cat version` still reaches the
   denied inode (`proc_shadow.c`, `syscalls_fs.c`).
-- **Reserved-fd table slots are finite.** The 64-entry table
+- **Reserved-fd table slots are finite.** The 160-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
-  parents and `/dev/shm` memfds. A `chroot(2)` gives its old root's
+  parents, `/dev/shm` memfds, the IPC broker connection and its wake
+  fds. A `chroot(2)` gives its old root's
   slot back only when the process has one thread (another may be
   mid-translation on it), so a multithreaded process that chroots into
   many distinct dirs eventually gets `-ENOSPC`; `chroot("/")` costs
@@ -68,6 +61,24 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
 Deliberate departures from kernel semantics, each judged not worth the
 cost of faithful emulation. Re-litigate only if a real guest trips over
 one.
+
+- **Calls handed off to guest context run at a tawcroot PC**
+  (sigsys-handler.md §"Blocking calls"): during the wait, async
+  handlers see tawcroot registers, and `pthread_cancel` of a thread
+  blocked there acts when the call returns. Affects the handoff users
+  listed there (x86 legacy waits, blocking `connect`/`send*`,
+  FIFO/tty opens, termios2 sets, SysV waits), not the rewound masked
+  waits or untrapped calls. With no handoff slot left, pure waits
+  return `-EINTR` early. A nested handoff deeper than 8 on one thread
+  (handlers interrupting waits that make blocking calls themselves)
+  loses its outermost slot.
+- **`accept4`'s peer address is the kernel's** (it is untrapped, so
+  it blocks natively): a client that bound a pathname shows its host
+  spelling, like `recvfrom`'s source; `getpeername` reverse-translates.
+- **SysV IPC** comes from the per-rootfs broker (ipc-broker.md
+  §"Divergences"): objects last the app session, a guest `munmap` of
+  an attach isn't counted as a detach, `GETNCNT`/`GETZCNT` count all
+  waiters of a set, no waiter fairness, `/proc/sysvipc` isn't listable.
 
 - **`statx()` reports `STATX_MNT_ID` even on pre-5.8 kernels** (extra
   fidelity). When the guest asks for it and the kernel returns neither
@@ -210,8 +221,10 @@ one.
   `dynamic_legacy_nr_probe`; the filter can't be dumped without
   `CONFIG_CHECKPOINT_RESTORE`). Each handled one forwards to its modern
   sibling (syscalls_legacy_x86.c, plus `getpgrp`/`time`/`alarm` in
-  syscalls_control.c). Only `pause` is knowingly unhandled; glibc routes
-  it through `ppoll`/sigsuspend, so no real caller hits it. Extend the
+  syscalls_control.c); the waiting ones (`poll`, `select`,
+  `epoll_wait`, `pause`, `accept`) are handoffs. `fork` is a handoff too;
+  `vfork` stays unhandled (a handoff can't share the parent's stack;
+  libcs use `clone`). Extend the
   prodenv probe first if the emulator misbehaves; aarch64 never had
   these numbers.
 

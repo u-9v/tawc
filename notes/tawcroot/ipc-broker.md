@@ -1,0 +1,138 @@
+# tawcroot — IPC broker (SysV IPC)
+
+Android kernels are built without `CONFIG_SYSVIPC`, and tawcroot's
+handler only ever sees one process. So SysV message queues, semaphores
+and shared memory come from a per-rootfs broker: a tawcroot process
+(`tawcroot --ipc-broker <fd>`) that holds every object of the rootfs
+and answers requests from the guest processes' handlers. Nothing in it
+is specific to a client program: fakeroot (msg queues plus a semaphore),
+PostgreSQL (a SysV shm segment) and `ipcs` work because the syscalls do.
+
+Code: `include/ipc.h` (protocol, limits), `src/ipc_broker.c` (the
+broker), `src/ipc_client.c` (connection, spawn, waits, fork/exec
+hooks), `src/syscalls_ipc.c` (the syscall handlers, the fork hook).
+Tests: integration `test_sysv_*`, plus the hosted lockstep and
+`/proc/sysvipc` checks.
+
+## Rendezvous and lifetime
+
+- **Name:** the abstract socket `\0tawcroot-ipc<N>-<uid>-<dev>-<ino>`,
+  from the top-level rootfs dir (`tawcroot_rootfs_init`), carried in
+  the exec state and kept across guest `chroot`, like an IPC namespace.
+  `N` is the protocol version: bump it with any protocol change so
+  differing builds (an app update mid-session, parallel worktrees on
+  `-r /`) never share a broker. Guest `bind`/`connect`/`sendto` to the
+  prefix get `EADDRINUSE`/`ECONNREFUSED`; the broker also drops peers
+  whose `SO_PEERCRED` uid isn't its own.
+- **Start:** the first client binds the name, listens, connects (the
+  connection queues in the backlog), then spawns the broker on the
+  listening fd: clone with no exit signal (the guest never sees a
+  `SIGCHLD`), `setsid`, clone again, exec `tawcroot_self_host_path`.
+  A close-on-exec pipe reports a failed exec, and the guest then gets
+  `-ENOSYS` like on a kernel without SysV. Two first clients race on the
+  bind; the loser connects to the winner.
+- **Fds:** the broker points 0/1/2 at `/dev/null` and closes every
+  other fd it inherited, keeping only the listener. Holding its
+  spawner's pipes hung `$(...)` around `faked` and the adb shell that
+  started it.
+- **Exit:** when it has no connection and no object. It closes the
+  listener; a client that connected since its last accept sees a reset
+  and starts a new broker. Objects nobody removes keep it alive, as on
+  Linux. On a phone it is reparented to init but stays in the app's
+  cgroup, so it dies with the app session (Linux's "until reboot"),
+  and adbd doesn't kill it when an `adb shell` ends.
+
+## Protocol
+
+`SOCK_SEQPACKET`, one request → one reply (`struct ipc_req` /
+`struct ipc_rep` + payload, an fd by `SCM_RIGHTS` for wake registration
+and `shmat`). The broker is single-threaded and never blocks on a
+client: replies go out `MSG_DONTWAIT`, and a client that can't take one
+loses its connection.
+
+**Processes.** One connection per process, a reserved fd, used under a
+futex lock (bounded: the broker answers at once). The broker groups
+connections by `SO_PEERCRED` tgid; a tgid with no connection left has
+exited, which is when its `SEM_UNDO` adjustments are applied (clamped
+to `[0, SEMVMX]`) and its shm attaches dropped. So a process must never
+leave its connection to a child:
+
+- **fork:** fork-like `clone` (no `CLONE_VM`; the filter's
+  `BITS_CLEAR` predicate) and x86's `fork` are handoffs; the child's
+  post phase closes the inherited connection and wake fds, adopts the
+  forking thread's handoff slots, resets locks a parent thread may have
+  held, and re-registers inherited SysV shm attaches (`SHM_INHERIT`).
+- **exec:** the connection is carried (non-CLOEXEC only around the
+  `execveat`), so `SEM_UNDO` survives exec as on Linux; the new image's
+  `IPC_OP_EXEC` drops the old image's wake fds and shm attaches.
+- **CLONE_VM children** (vfork, posix_spawn) share our memory but not
+  our process: each call opens a connection of its own, and a call
+  that would block returns `-EINTR`.
+
+**Waits.** Each thread that waits has a wake eventfd (reserved fd),
+registered once (`WAKE_REGISTER`, `SCM_RIGHTS`) into one of 32 slots
+of the connection; slots of exited threads are reclaimed when the table
+is full. A blocking op the broker can't complete registers that slot
+with the object and replies `IPC_WOULD_BLOCK`; any change to the object
+writes every registered eventfd and drops the registrations. The client
+then waits with a handoff (`ppoll` on the eventfd in guest context,
+sigsys-handler.md §"Blocking calls"), whose post phase drains the
+eventfd and retries with `a[5] = 1`, so an object removed meanwhile
+reads `-EIDRM`. The broker only ever notifies a waiter, never commits
+an operation to one, so a waiter that leaves (signal, `siglongjmp`,
+thread exit) loses nothing. `ppoll`'s restart behaviour is exactly
+`msgrcv`/`semop`'s: `-EINTR` after a handler ran, restarted otherwise.
+`semtimedop` keeps a `CLOCK_MONOTONIC` deadline across retries and
+reports `EAGAIN` once it has passed. Wakeups go to every waiter on the
+object (no FIFO handoff to the oldest).
+
+## Objects
+
+Kernel limits and structure layouts (`msqid64_ds`, `semid64_ds`,
+`shmid64_ds`, `ipc64_perm`, `msginfo`, `seminfo`, `shminfo64`,
+`shm_info` from the uapi headers, so each arch gets its own). Ids are
+`seq * 32768 + index`; a stale id is `EINVAL`. Permissions follow
+`ipcperms()` against the caller's virtual euid/egid (sent with every
+request), fake root counting as `CAP_IPC_OWNER`/`CAP_SYS_ADMIN`;
+supplementary groups are not consulted. `IPC_64` in a cmd is ignored.
+
+- **Message queues:** `msgsnd`/`msgrcv` with type 0/>0/<0,
+  `MSG_EXCEPT`, `MSG_NOERROR`, `E2BIG` leaving the message queued,
+  `MSG_COPY`, `IPC_NOWAIT`; `msgctl` `IPC_STAT/SET/RMID`, `MSG_STAT`,
+  `MSG_STAT_ANY`, `IPC_INFO`, `MSG_INFO`.
+- **Semaphores:** `semop` is all-or-nothing on a copy, with earlier ops
+  of the same call on the same semaphore counted; `SEM_UNDO` bounds
+  (`ERANGE`); `semctl` `GETVAL/GETPID/GETNCNT/GETZCNT/GETALL`,
+  `SETVAL/SETALL` (which clear every process's adjustment, as Linux),
+  `IPC_STAT/SET/RMID`, `SEM_STAT(_ANY)`, `IPC_INFO`, `SEM_INFO`.
+- **Shared memory:** each segment is a broker-held memfd; `shmat` gets
+  it by `SCM_RIGHTS` and maps it `MAP_SHARED` (`SHM_RND` to the host
+  page size, `SHM_RDONLY`, `SHM_EXEC`, `SHM_REMAP`; without `SHM_REMAP`
+  a fixed address uses `MAP_FIXED_NOREPLACE` and checks the result).
+  The client keeps an attach table (address → id) for `shmdt` and fork.
+  `IPC_RMID` makes the key private and sets `SHM_DEST`; the segment
+  lives until the last detach. `SHM_LOCK/UNLOCK` only flip the flag.
+
+`/proc/sysvipc/{msg,sem,shm}` are proc shadows filled from the broker
+(`IPC_OP_PROC_LIST`) in the kernel's layout, and `kernel.msgmax`,
+`msgmnb`, `msgmni`, `sem`, `shmmax`, `shmall`, `shmmni` from the
+constants, so `ipcs` lists the rootfs's objects, not the host kernel's.
+
+## Divergences
+
+Also listed in status.md:
+
+- Objects last until the app session ends, not until reboot. A broker
+  crash loses them, like a kernel crash would.
+- A guest `munmap` of a SysV attach isn't seen (`munmap` isn't
+  trapped): it stays in `shm_nattch` until `shmdt` or exit.
+- `GETNCNT`/`GETZCNT` count every waiter registered on the set: the
+  broker doesn't keep each waiter's blocking op.
+- No FIFO fairness between waiters; `semop` sleepers all retry.
+- `pthread_cancel` of a thread blocked in a SysV wait acts when the
+  wait returns (handoff divergence).
+- `/proc/sysvipc` can be opened but not listed (no directory shadow);
+  its tables are cut at the reply size (~500 rows).
+- POSIX `/dev/shm` names are still per process
+  (`issues/tawcroot-dev-shm-not-shared.md`); moving them to the broker
+  is the open part of `plans/tawcroot-ipc-broker.md`.
