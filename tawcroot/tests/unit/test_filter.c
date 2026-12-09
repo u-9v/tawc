@@ -19,6 +19,9 @@
 
 #define BPF_BAD 0xfffffffeu
 #define ENOSYS_RET (SECCOMP_RET_ERRNO | 38)
+#define TRAP       (SECCOMP_RET_TRAP | TAWCROOT_TRAP_DATA)
+#define STUB  0x40006789abcdef00ULL
+#define STUB2 0x40006789abcdf040ULL
 
 /* Interpreter for the subset the builder emits. *steps counts executed
  * instructions; *loads_other is set when anything but nr/arch is
@@ -49,6 +52,9 @@ static uint32_t run(const struct sock_filter *prog, size_t len,
 		case BPF_JMP | BPF_JGE | BPF_K:
 			pc += A >= in.k ? in.jt : in.jf;
 			break;
+		case BPF_JMP | BPF_JSET | BPF_K:
+			pc += (A & in.k) ? in.jt : in.jf;
+			break;
 		case BPF_RET | BPF_K:
 			if (steps) *steps = st;
 			if (loads_other) *loads_other = other;
@@ -73,24 +79,38 @@ static uint32_t reference(const struct tawcroot_trap *t, size_t n,
 		int hit = t[i].n_preds == 0;
 		for (int j = 0; j < t[i].n_preds; j++) {
 			const tawcroot_trap_pred *p = &t[i].preds[j];
-			uint32_t v = (uint32_t)d->args[p->arg];
-			if (p->op == TAWC_TRAP_ARG_GE ? v >= p->k : v == p->k)
+			uint64_t w = d->args[p->arg];
+			uint32_t v = (uint32_t)w;
+			if (p->op == TAWC_TRAP_ARG_NONNULL_OUTSIDE)
+				hit |= w != 0 && (w < p->lo || w >= p->hi);
+			else if (p->op == TAWC_TRAP_ARG_BITS_CLEAR)
+				hit |= (v & p->k) == 0;
+			else if (p->op == TAWC_TRAP_ARG_GE ? v >= p->k
+							   : v == p->k)
 				hit = 1;
 		}
 		if (!hit) return SECCOMP_RET_ALLOW;
-		return d->instruction_pointer == stub ? SECCOMP_RET_ALLOW
-						      : SECCOMP_RET_TRAP;
+		return d->instruction_pointer == stub ||
+		       d->instruction_pointer == STUB2 ? SECCOMP_RET_ALLOW
+						       : TRAP;
 	}
 	return SECCOMP_RET_ALLOW;
 }
 
-#define STUB 0x40006789abcdef00ULL
+static const uint64_t ALLOW_IPS[] = { STUB, STUB2 };
 
 static struct sock_filter g_prog[BPF_MAXINSNS];
 
+static long build_into(struct sock_filter *prog,
+		       const struct tawcroot_trap *t, size_t n, uint32_t arch)
+{
+	return tawcroot_build_filter(prog, BPF_MAXINSNS, t, n, ALLOW_IPS, 2,
+				     arch);
+}
+
 static long build(const struct tawcroot_trap *t, size_t n, uint32_t arch)
 {
-	return tawcroot_build_filter(g_prog, BPF_MAXINSNS, t, n, STUB, arch);
+	return build_into(g_prog, t, n, arch);
 }
 
 /* The production trap set, as filter.c assembles it. */
@@ -106,7 +126,8 @@ static size_t real_traps(struct tawcroot_trap *out, size_t cap)
 
 static const uint64_t IPS[] = {
 	STUB, STUB + 2, STUB - 4, (STUB & 0xffffffffu) | (1ULL << 40),
-	STUB & 0xffffffff00000000ULL,
+	STUB & 0xffffffff00000000ULL, STUB2, STUB2 + 4,
+	(STUB2 & 0xffffffffu) | (STUB & 0xffffffff00000000ULL),
 };
 static const uint64_t ARGS[] = { 0, 7, 17, 999, 1000, 1001, 0xffffffffu,
 				 0x100000000ULL | 1000 };
@@ -193,13 +214,13 @@ test(filter_registered_predicates)
 	d.args[0] = 999;
 	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
 	d.args[0] = 1000;
-	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_TRAP);
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), TRAP);
 	d.nr = TAWC_SYS_getsockopt;
 	d.args[1] = 1;   /* SOL_SOCKET */
 	d.args[2] = 4;   /* SO_ERROR */
 	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
 	d.args[2] = 17;  /* SO_PEERCRED */
-	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_TRAP);
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), TRAP);
 }
 
 test(filter_x32_numbers_are_enosys)
@@ -228,20 +249,26 @@ test(filter_predicates)
 		{ .nr = 55, .n_preds = 2,
 		  .preds = { { TAWC_TRAP_ARG_EQ, 2, 17 },
 			     { TAWC_TRAP_ARG_EQ, 1, 4 } } },
+		{ .nr = 56, .n_preds = 1,
+		  .preds = { { TAWC_TRAP_ARG_BITS_CLEAR, 0, 0x100 } } },
 	};
-	long len = build(t, 2, AUDIT_ARCH_X86_64);
+	long len = build(t, 3, AUDIT_ARCH_X86_64);
 	struct seccomp_data d = { .nr = 3, .arch = AUDIT_ARCH_X86_64,
 				  .instruction_pointer = STUB + 2 };
 	const struct { int nr; int arg; uint64_t v; uint32_t want; } T[] = {
 		{ 3, 0, 999, SECCOMP_RET_ALLOW },
-		{ 3, 0, 1000, SECCOMP_RET_TRAP },
-		{ 3, 0, 0xffffffffu, SECCOMP_RET_TRAP },
+		{ 3, 0, 1000, TRAP },
+		{ 3, 0, 0xffffffffu, TRAP },
 		/* Only the low word counts, as for the kernel's int fd. */
 		{ 3, 0, 0x100000000ULL | 5, SECCOMP_RET_ALLOW },
-		{ 55, 2, 17, SECCOMP_RET_TRAP },
-		{ 55, 1, 4, SECCOMP_RET_TRAP },
+		{ 55, 2, 17, TRAP },
+		{ 55, 1, 4, TRAP },
 		{ 55, 2, 4, SECCOMP_RET_ALLOW },
 		{ 55, 0, 17, SECCOMP_RET_ALLOW },
+		{ 56, 0, 0x11, TRAP },
+		{ 56, 0, 0x111, SECCOMP_RET_ALLOW },
+		{ 56, 0, 0x100000011ULL, TRAP },
+		{ 56, 1, 0x100, TRAP },
 	};
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
 		d.nr = T[i].nr;
@@ -275,7 +302,7 @@ test(filter_large_trap_set)
 	for (int nr = 0; nr < 3000; nr++) {
 		struct seccomp_data d = { .nr = nr, .arch = AUDIT_ARCH_AARCH64,
 					  .instruction_pointer = STUB + 4 };
-		uint32_t want = nr % 3 ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRAP;
+		uint32_t want = nr % 3 ? SECCOMP_RET_ALLOW : TRAP;
 		test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), want);
 	}
 }
@@ -290,8 +317,20 @@ test(filter_builder_rejects_bad_input)
 	test_int_eq(build(bad_arg, 1, AUDIT_ARCH_X86_64), -22);
 	struct tawcroot_trap one[] = { { .nr = 1 } };
 	struct sock_filter tiny[4];
-	test_int_eq(tawcroot_build_filter(tiny, 4, one, 1, STUB,
+	test_int_eq(tawcroot_build_filter(tiny, 4, one, 1, ALLOW_IPS, 2,
 					  AUDIT_ARCH_X86_64), -7);
+	test_int_eq(tawcroot_build_filter(g_prog, BPF_MAXINSNS, one, 1,
+					  ALLOW_IPS, 0, AUDIT_ARCH_X86_64),
+		    -22);
+	struct tawcroot_trap bad_range[] = {
+		{ .nr = 1, .n_preds = 1, .preds = { { .op =
+		  TAWC_TRAP_ARG_NONNULL_OUTSIDE, .arg = 0,
+		  .lo = 0xfffff000ULL, .hi = 0x100001000ULL } } },
+	};
+	test_int_eq(build(bad_range, 1, AUDIT_ARCH_X86_64), -22);
+	bad_range[0].preds[0].lo = 0;
+	bad_range[0].preds[0].hi = 0x1000;
+	test_int_eq(build(bad_range, 1, AUDIT_ARCH_X86_64), -22);
 	static struct tawcroot_trap many[3000];
 	for (int i = 0; i < 3000; i++) many[i] = (struct tawcroot_trap){ .nr = i };
 	test_int_eq(build(many, 3000, AUDIT_ARCH_X86_64), -7);
@@ -315,8 +354,7 @@ test(filter_ioctl_traps_only_handled_cmds)
 	const uint32_t arches[] = { AUDIT_ARCH_X86_64, AUDIT_ARCH_AARCH64 };
 	for (size_t a = 0; a < 2; a++) {
 		long len = build(t, n, arches[a]);
-		long olen = tawcroot_build_filter(old_prog, BPF_MAXINSNS, old,
-						  n, STUB, arches[a]);
+		long olen = build_into(old_prog, old, n, arches[a]);
 		test_true(len > 0 && olen > 0);
 		struct seccomp_data d = { .arch = arches[a],
 					  .instruction_pointer = STUB + 2 };
@@ -330,7 +368,7 @@ test(filter_ioctl_traps_only_handled_cmds)
 			int listed = 0;
 			for (size_t k = 0; k < nc; k++) listed |= cmds[k] == c;
 			uint32_t r = run(g_prog, (size_t)len, &d, 0, 0);
-			uint32_t want = listed ? SECCOMP_RET_TRAP
+			uint32_t want = listed ? TRAP
 					       : SECCOMP_RET_ALLOW;
 			test_int_eq(r, want);
 			hits += listed;
@@ -338,7 +376,7 @@ test(filter_ioctl_traps_only_handled_cmds)
 		for (size_t k = 0; k < nc; k++) {
 			d.args[1] = cmds[k];
 			test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
-				    SECCOMP_RET_TRAP);
+				    TRAP);
 			int next_listed = 0;
 			for (size_t j = 0; j < nc; j++)
 				next_listed |= cmds[j] == cmds[k] + 1;
@@ -370,5 +408,50 @@ test(filter_ioctl_traps_only_handled_cmds)
 			}
 		}
 		test_int_eq(diff, 0);
+	}
+}
+
+/* NONNULL_OUTSIDE against the full 64-bit value, for a table below
+ * 4 GiB (x86_64's image) and one above (aarch64's), next to other
+ * predicates on the same nr. */
+test(filter_nonnull_outside_predicate)
+{
+	const uint64_t bases[] = { 0x40123400ULL, 0x2000123400ULL };
+	for (size_t bi = 0; bi < 2; bi++) {
+		uint64_t lo = bases[bi], hi = lo + 0x600;
+		struct tawcroot_trap t[] = {
+			{ .nr = 7, .n_preds = 2, .preds = {
+				{ .op = TAWC_TRAP_ARG_EQ, .arg = 0, .k = 5 },
+				{ .op = TAWC_TRAP_ARG_NONNULL_OUTSIDE,
+				  .arg = 3, .lo = lo, .hi = hi } } },
+			{ .nr = 9, .n_preds = 1, .preds = {
+				{ .op = TAWC_TRAP_ARG_NONNULL_OUTSIDE,
+				  .arg = 0, .lo = lo, .hi = hi } } },
+		};
+		const uint64_t vals[] = {
+			0, 1, lo - 1, lo, lo + 8, hi - 1, hi, hi + 1,
+			lo & 0xffffffffu, (lo & 0xffffffffu) | (5ULL << 32),
+			lo + (1ULL << 32), 1ULL << 32, 0xffffffffULL,
+			0xffffffffffffffffULL, 0x7ffc12345678ULL,
+		};
+		const uint32_t arches[] = { AUDIT_ARCH_X86_64,
+					    AUDIT_ARCH_AARCH64 };
+		for (size_t a = 0; a < 2; a++) {
+			long len = build(t, 2, arches[a]);
+			test_true(len > 0);
+			for (int nr = 6; nr <= 10; nr++)
+			for (size_t i = 0; i < sizeof vals / 8; i++)
+			for (int k = 0; k < 6; k++)
+			for (size_t ip = 0; ip < sizeof IPS / 8; ip++) {
+				struct seccomp_data d = {
+					.nr = nr, .arch = arches[a],
+					.instruction_pointer = IPS[ip],
+				};
+				d.args[k] = vals[i];
+				test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+					    reference(t, 2, STUB, arches[a],
+						      &d));
+			}
+		}
 	}
 }

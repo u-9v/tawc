@@ -8,6 +8,7 @@
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "io.h"
+#include "ipc.h"
 #include "loader_map.h"
 #include "path.h"
 #include "path_scratch.h"
@@ -279,6 +280,17 @@ static int shadow_classify_rel(const char *p)
 		{ "version",                TAWCROOT_PROC_SHADOW_VERSION },
 		{ "uptime",                 TAWCROOT_PROC_SHADOW_UPTIME },
 		{ "loadavg",                TAWCROOT_PROC_SHADOW_LOADAVG },
+		/* SysV IPC is the broker's, not the kernel's (ipc.h). */
+		{ "sysvipc/msg",            TAWCROOT_PROC_SHADOW_SYSVIPC_MSG },
+		{ "sysvipc/sem",            TAWCROOT_PROC_SHADOW_SYSVIPC_SEM },
+		{ "sysvipc/shm",            TAWCROOT_PROC_SHADOW_SYSVIPC_SHM },
+		{ "sys/kernel/msgmax",      TAWCROOT_PROC_SHADOW_MSGMAX },
+		{ "sys/kernel/msgmnb",      TAWCROOT_PROC_SHADOW_MSGMNB },
+		{ "sys/kernel/msgmni",      TAWCROOT_PROC_SHADOW_MSGMNI },
+		{ "sys/kernel/sem",         TAWCROOT_PROC_SHADOW_SEM },
+		{ "sys/kernel/shmmax",      TAWCROOT_PROC_SHADOW_SHMMAX },
+		{ "sys/kernel/shmall",      TAWCROOT_PROC_SHADOW_SHMALL },
+		{ "sys/kernel/shmmni",      TAWCROOT_PROC_SHADOW_SHMMNI },
 	};
 	for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
 		if (tawc_streq(p, files[i].name)) return files[i].kind;
@@ -720,9 +732,79 @@ static long open_proc_loadavg_shadow(void)
 	return memfd_from_bytes("tawcroot-loadavg", buf, pos);
 }
 
+/* /proc/sysvipc/<kind>: the broker's table, in the kernel's layout. */
+static long open_sysvipc_shadow(long kind)
+{
+	size_t cap = IPC_MAX_PAYLOAD;
+	long p = tawc_mmap(0, cap, 3, 0x22, -1, 0);
+	if (p < 0 && p > -4096) return TAWC_ENOMEM;
+	const int64_t a[6] = { kind, 0, 0, 0, 0, 0 };
+	struct ipc_rep rep;
+	long rv = tawcroot_ipc_call(IPC_OP_PROC_LIST, a, 0, 0, (void *)p, cap,
+				    &rep, 0);
+	long fd = rv < 0 ? rv
+		: memfd_from_bytes("tawcroot-sysvipc", (const char *)p,
+				   rep.data_len < cap ? rep.data_len : cap);
+	tawc_munmap((void *)p, cap);
+	return fd;
+}
+
+/* The IPC limits sysctls (read-only here: the broker's are fixed). */
+static long open_ipc_limit_shadow(int kind)
+{
+	char buf[96];
+	size_t pos = 0;
+	long e = 0;
+	switch (kind) {
+	case TAWCROOT_PROC_SHADOW_MSGMAX:
+		e = tawc_str_append_dec(buf, sizeof buf, &pos, IPC_MSGMAX); break;
+	case TAWCROOT_PROC_SHADOW_MSGMNB:
+		e = tawc_str_append_dec(buf, sizeof buf, &pos, IPC_MSGMNB); break;
+	case TAWCROOT_PROC_SHADOW_MSGMNI:
+	case TAWCROOT_PROC_SHADOW_SHMMNI:
+		e = tawc_str_append_dec(buf, sizeof buf, &pos,
+					kind == TAWCROOT_PROC_SHADOW_MSGMNI
+					? IPC_MSGMNI : IPC_SHMMNI);
+		break;
+	case TAWCROOT_PROC_SHADOW_SEM:
+		/* SEMMSL SEMMNS SEMOPM SEMMNI, tab-separated. */
+		e = tawc_str_append_dec(buf, sizeof buf, &pos, IPC_SEMMSL);
+		if (!e) e = tawc_str_append(buf, sizeof buf, &pos, "\t");
+		if (!e) e = tawc_str_append_dec(buf, sizeof buf, &pos,
+						(long)IPC_SEMMNS);
+		if (!e) e = tawc_str_append(buf, sizeof buf, &pos, "\t");
+		if (!e) e = tawc_str_append_dec(buf, sizeof buf, &pos,
+						IPC_SEMOPM);
+		if (!e) e = tawc_str_append(buf, sizeof buf, &pos, "\t");
+		if (!e) e = tawc_str_append_dec(buf, sizeof buf, &pos,
+						IPC_SEMMNI);
+		break;
+	case TAWCROOT_PROC_SHADOW_SHMMAX:
+	case TAWCROOT_PROC_SHADOW_SHMALL:
+		e = tawc_str_append_dec(buf, sizeof buf, &pos,
+					(long)IPC_SHMMAX);
+		break;
+	}
+	if (!e) e = tawc_str_append(buf, sizeof buf, &pos, "\n");
+	if (e) return TAWC_EFAULT;
+	return memfd_from_bytes("tawcroot-ipc-limit", buf, pos);
+}
+
 long tawcroot_proc_shadow_open(int kind)
 {
 	switch (kind) {
+	case TAWCROOT_PROC_SHADOW_SYSVIPC_MSG:
+	case TAWCROOT_PROC_SHADOW_SYSVIPC_SEM:
+	case TAWCROOT_PROC_SHADOW_SYSVIPC_SHM:
+		return open_sysvipc_shadow(kind - TAWCROOT_PROC_SHADOW_SYSVIPC_MSG);
+	case TAWCROOT_PROC_SHADOW_MSGMAX:
+	case TAWCROOT_PROC_SHADOW_MSGMNB:
+	case TAWCROOT_PROC_SHADOW_MSGMNI:
+	case TAWCROOT_PROC_SHADOW_SEM:
+	case TAWCROOT_PROC_SHADOW_SHMMAX:
+	case TAWCROOT_PROC_SHADOW_SHMALL:
+	case TAWCROOT_PROC_SHADOW_SHMMNI:
+		return open_ipc_limit_shadow(kind);
 	case TAWCROOT_PROC_SHADOW_MAPS:
 		return open_proc_maps_shadow();
 	case TAWCROOT_PROC_SHADOW_OVERFLOWUID:

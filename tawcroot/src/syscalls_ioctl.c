@@ -10,6 +10,7 @@
 #include "ioctl_cmds.h"
 #include "io.h"
 #include "raw_sys.h"
+#include "resume.h"
 #include "sysnr.h"
 #include "tawc_uapi.h"
 #include "usercopy.h"
@@ -73,12 +74,54 @@ static const struct ioctl_cmd {
 };
 #define N_CMDS (sizeof g_cmds / sizeof g_cmds[0])
 
+static const struct ioctl_cmd *find_cmd(unsigned int cmd)
+{
+	for (size_t i = 0; i < N_CMDS; i++)
+		if (g_cmds[i].cmd == cmd) return &g_cmds[i];
+	return 0;
+}
+
+/* The termios2 sets run as handoffs (resume.h): the drain variants
+ * wait for the tty's output, and every set from a background job must
+ * meet SIGTTOU, which the handler's blocked mask would let through. The
+ * EACCES fallback to the legacy cmd is chained from the post phase. */
+static long tcsets2_post(ucontext_t *uc, long rv,
+			 const tawcroot_syscall_args *orig, void *scratch,
+			 size_t len)
+{
+	(void)scratch;
+	(void)len;
+	const struct ioctl_cmd *c = find_cmd((unsigned int)orig->b);
+	if (rv != TAWC_EACCES || !c || c->kind != TERMIOS2_SET) return rv;
+	unsigned char buf[TAWC_KERN_TERMIOS_SIZE];
+	if (tawc_copy_from_guest(buf, sizeof buf,
+				 (const void *)(uintptr_t)orig->c) < 0)
+		return TAWC_EFAULT;
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0)
+		return TAWC_RAW(TAWC_SYS_ioctl, orig->a, (long)c->legacy,
+				(long)buf, 0, 0, 0);
+	__builtin_memcpy(h.scratch, buf, sizeof buf);
+	const long a[6] = { orig->a, (long)c->legacy,
+			    (long)(uintptr_t)h.scratch, 0, 0, 0 };
+	return tawcroot_handoff_commit(uc, &h, TAWC_SYS_ioctl, a,
+				       TAWC_HANDOFF_POST_NONE, sizeof buf);
+}
+
 static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
 	long fd  = args->a;
 	unsigned int cmd = (unsigned int)args->b;
 	long arg = args->c;
+
+	const struct ioctl_cmd *ent = find_cmd(cmd);
+	if (ent && ent->kind == TERMIOS2_SET) {
+		const long a[6] = { args->a, args->b, args->c,
+				    args->d, args->e, args->f };
+		long h = tawcroot_handoff(uc, TAWC_SYS_ioctl, a,
+					  TAWC_HANDOFF_POST_TCSETS2, 0, 0);
+		if (h == TAWCROOT_RV_RESUMED) return h;
+	}
 
 	long rv = TAWC_RAW(TAWC_SYS_ioctl, fd, args->b, arg,
 	                   args->d, args->e, args->f);
@@ -101,6 +144,7 @@ static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 void tawcroot_ioctl_register(void)
 {
 	tawcroot_dispatch_install(TAWC_SYS_ioctl, handle_ioctl);
+	tawcroot_handoff_register_post(TAWC_HANDOFF_POST_TCSETS2, tcsets2_post);
 	/* Trap only g_cmds: GPU, binder and tty ioctls are hot and would
 	 * otherwise each pay a trap. */
 	for (size_t i = 0; i < N_CMDS; i++)

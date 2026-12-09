@@ -16,6 +16,7 @@
 #include "exec_state.h"
 #include "identity.h"
 #include "io.h"
+#include "ipc.h"
 #include "linkstore.h"
 #include "loader_elf.h"
 #include "loader_exec.h"
@@ -24,7 +25,6 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
-#include "shm.h"
 #include "signal_shadow.h"
 #include "syscalls_fs.h"
 #include "tawc_string.h"
@@ -42,8 +42,6 @@
 
 _Static_assert(TAWCROOT_EXEC_STATE_MAX_BINDS == TAWCROOT_MAX_BINDS,
                "exec_state must carry every bind");
-_Static_assert(TAWCROOT_EXEC_STATE_MAX_SHM == TAWCROOT_SHM_MAX,
-               "exec_state must carry every shm entry");
 
 /* Everything prepare() stages, in a slot claimed per exec (handlers
  * run concurrently on several threads, and a CLONE_VM child shares our
@@ -69,9 +67,6 @@ struct exec_scratch {
 	const char   *bind_dst[TAWCROOT_MAX_BINDS];
 	unsigned char bind_ro[TAWCROOT_MAX_BINDS];
 	struct tawcroot_view_snap view;
-	char          shm_name[TAWCROOT_SHM_MAX][TAWCROOT_SHM_NAME_MAX + 1];
-	const char   *shm_name_ptr[TAWCROOT_SHM_MAX];
-	int           shm_fd[TAWCROOT_SHM_MAX];
 	tawcroot_exec_state_header hdr;
 	/* Buffered writes to the state memfd: out[0] lands at out_off. */
 	int           out_fd;
@@ -523,7 +518,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 	}
 
 	/* (5) Per-process state --exec-child re-establishes: identity,
-	 * signal mask and, in rootfs mode, the view (rootfs, binds, shm,
+	 * signal mask and, in rootfs mode, the view (rootfs, binds,
 	 * linkstore). */
 	tawc_identity ident_snap;
 	tawcroot_identity_get(&ident_snap);
@@ -531,7 +526,11 @@ static long prepare(struct exec_scratch *s, const char *path,
 		.exec_fd  = fd,
 		.identity = &ident_snap,
 		.sigmask  = sigmask,
+		/* The connection is ours only if we own it (not a vfork
+		 * child of its owner); commit makes it inheritable. */
+		.ipc_fd   = tawcroot_ipc_conn_fd(),
 	};
+	tawcroot_ipc_get_key(&extras.ipc_key_dev, &extras.ipc_key_ino);
 
 	/* One consistent copy: a chroot racing on another thread must not
 	 * hand the child a mix of two views. */
@@ -555,16 +554,6 @@ static long prepare(struct exec_scratch *s, const char *path,
 		extras.bind_dst = s->bind_dst;
 		extras.bind_ro  = s->bind_ro;
 		extras.root_ro  = (uint32_t)s->view.root_ro;
-
-		/* The shm memfds are non-CLOEXEC: the child re-registers
-		 * the same fd numbers. */
-		size_t shm_n = tawcroot_shm_export_all(s->shm_name, s->shm_fd,
-		                                       TAWCROOT_SHM_MAX);
-		for (size_t i = 0; i < shm_n; i++)
-			s->shm_name_ptr[i] = s->shm_name[i];
-		extras.n_shm    = (uint32_t)shm_n;
-		extras.shm_name = s->shm_name_ptr;
-		extras.shm_fd   = s->shm_fd;
 	}
 
 	if (r == 0) {
@@ -700,9 +689,11 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 	 * ps e) the guest's; the new tawcroot reads the copy in the state. */
 	long er = tawc_fcntl(prep->exec_fd, F_SETFD, 0);
 	if (er == 0) er = tawc_fcntl(prep->mfd, F_SETFD, 0);
+	if (er == 0) tawcroot_ipc_before_exec();
 	if (er == 0)
 		er = tawc_execveat((int)exe_fd, "", new_argv,
 		                   (char *const *)envp, AT_EMPTY_PATH);
+	tawcroot_ipc_exec_failed();
 	tawc_close((int)exe_fd);
 	prep_release(prep);
 	return er;

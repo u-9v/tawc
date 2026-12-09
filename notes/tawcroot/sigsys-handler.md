@@ -14,7 +14,13 @@ Every syscall the filter `RET_TRAP`s lands in `sigsys_handler`
    handler; on `-EACCES` at virtual euid 0, retry with the DAC-override
    rescue (path-translation.md §"DAC override").
 5. Write the return value into the saved return register; sigreturn
-   resumes the guest after its `syscall`/`svc`.
+   resumes the guest after its `syscall`/`svc`. A handler that rewound
+   or handed the call off (§"Blocking calls") returns
+   `TAWCROOT_RV_RESUMED` and the frame is left as it set it up.
+
+Before dispatch, a trap from `tawcroot_handoff_marker_ret` finishes a
+handoff, and a trap without our `RET_DATA` tag (only Android's filter
+trapped) is `-ENOSYS`.
 
 The table (`src/dispatch.c`) is a flat array indexed by syscall number,
 filled once at init by the per-file `*_register` functions; the filter's
@@ -342,6 +348,9 @@ production objects are the gate.
   `tawc_str_copy`, `tawc_proc_fd_path` (`include/io.h`).
 - **Trapped-and-denied** syscalls register `tawcroot_deny_enosys` or
   `tawcroot_deny_eperm` with the reason at the registration site.
+- **No unbounded waits in the handler** (§"Blocking calls"): a call
+  that can wait on another process, peer or device is untrapped,
+  rewound or handed off; `test_blocking_audit.c` lists the rest.
 - **`/proc` shadows** live in `src/proc_shadow.c`: a new shadow file is
   one classifier kind, one synthesizer and one line in
   `tawcroot_proc_shadow_open`. Open, access and the stat pipeline all
@@ -349,3 +358,94 @@ production objects are the gate.
   answers come from the kind, never by building the content. Every kind
   that opens must also stat; `hosted_proc_shadow_open_stat_lockstep`
   enforces it.
+
+### Blocking calls
+
+The handler runs with every signal masked, so a call it completes
+itself can't be interrupted, stopped or cancelled; and a guest wait mask
+holding SIGSYS would let a handler run with our trap blocked, which the
+kernel turns into a kill (wmww/tawc#27). Two invariants:
+
+1. **The handler never waits on another process, peer or device.** A
+   call that can wait without bound runs in guest context, with the
+   guest's mask and stack, so the kernel's own EINTR, restart,
+   stop/continue, nesting and `siglongjmp` semantics apply.
+2. **No guest sigset with SIGSYS set becomes a blocked set in the
+   kernel** (`rt_sigprocmask`, `sa_mask` and every wait mask).
+
+Waits bounded by the kernel or by another handler's critical section
+(page cache, `/proc` reads, the link store lock, the broker's reply)
+stay in the handler. `tests/unit/test_blocking_audit.c` counts every
+raw syscall in `src/` that can wait, per file, against an audited list
+with each one's reason; a new one fails until it moves to guest context
+or is justified there.
+
+Three mechanisms, simplest first (`src/resume.c`, `include/resume.h`):
+
+- **Don't trap it.** Filter predicates (seccomp-filter.md) keep calls
+  the handler has nothing to do for off it: `fcntl` traps only for
+  reserved fds and the seal commands, `ioctl` only for its table,
+  `accept4` not at all (its peer address is the kernel's, like
+  `recvfrom`'s; `getpeername` still reverse-translates).
+- **Rewind.** For `ppoll`, `pselect6`, `epoll_pwait{,2}`,
+  `rt_sigsuspend` and `io_pgetevents` (`syscalls_wait.c`), which trap
+  only for a non-NULL mask (or `{mask, size}` pack) pointer outside
+  `g_masks`: the handler copies the mask, clears SIGSYS, points the
+  argument register at an entry of the immutable, deduplicated table
+  and moves the PC back onto the guest's own syscall instruction
+  (seccomp's rollback already restored the number and first argument).
+  The guest re-executes its call at its own PC, which the filter now
+  allows, so cancellation works natively too. **Register rule:** only
+  argument registers within the call's arity change, and only to point
+  at memory equal to the guest's but for SIGSYS; the table page is
+  read-only except while an entry is appended. A full table (127
+  masks) or an unreadable instruction falls back to a handoff.
+- **Handoff.** For calls that need a post phase or rewritten memory:
+  the handler claims a slot (tawcroot memory, never the guest stack —
+  a native syscall writes nothing below SP, and Go guarantees only
+  ~128 bytes there), saves the guest's registers and arguments in it,
+  loads the call into the syscall registers and the slot's token into
+  a spare register (r12 / x9), and points the PC at
+  `tawcroot_handoff_insn` in the stub, a second allowlisted IP. The
+  call runs there in guest context; restarts rewind onto the same
+  instruction. Then a marker (`getuid`, which the filter traps
+  unconditionally, from an IP it doesn't allow) traps back, and
+  `tawcroot_handoff_finish` restores the registers, runs the post
+  phase (which may chain another handoff) and returns the result at
+  the guest's resume PC.
+
+Handoff users: x86 legacy `poll`/`select`/`epoll_wait`/`pause`/`accept`
+(as `ppoll`/`pselect6`/`epoll_pwait`/`ppoll`/`accept4`; `select`'s post
+phase writes the remaining time back), `connect`/`sendto`/`sendmsg` on
+blocking sockets without `MSG_DONTWAIT` (translated address in the
+slot's scratch; a tier-3 parent fd is kept in `sock_parents`), opens of
+FIFOs and char devices other than memory devices (one `fstatat` probe
+per eligible open), termios2 sets (drains; SIGTTOU for background
+jobs), `fcntl` lock waits on guest fds above the floor, fork-like
+`clone` (ipc-broker.md) and the SysV waits.
+
+Rules:
+
+- **Nothing tawcroot owns lives across the wait but the slot.** A
+  guest handler may `siglongjmp` away, fork or exit the thread during
+  the call. An abandoned slot is bounded: at most 8 per thread (the
+  oldest goes; legitimate nesting, a handler interrupting a wait
+  making a blocking call itself, is shallow), and slots of exited
+  threads are reclaimed when the 256-slot pool runs out. A fork child
+  adopts the forking thread's slots and drops the others'.
+- **No slot** (pool exhausted) or a **DAC-override rescue** in
+  progress (its widened modes last only while the handler runs): calls
+  with side effects complete in the handler as before; pure waits
+  return `-EINTR`, which a wait may always do. A handed-off call that
+  fails `-EACCES` at virtual euid 0 is re-run through the rescue from
+  its post phase.
+- **Stacked filter:** our TRAPs carry `TAWCROOT_TRAP_DATA` in
+  `si_errno`; a trap without it only came from Android's filter, which
+  would trap the call from our stub too, so it gets `-ENOSYS` — that
+  also stops a rewound or handed-off call Android traps from looping.
+
+Divergence inherent to handoffs: during the wait, the guest's async
+handlers see a tawcroot PC and registers, so `pthread_cancel` of a
+thread blocked in a handed-off call (glibc ≥ 2.41 and musl act only
+when the PC is inside their syscall bridge) acts when the call
+returns. Rewound and untrapped calls don't have it.

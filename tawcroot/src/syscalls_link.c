@@ -171,6 +171,36 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 	return link_emulate(AT_FDCWD, hostp, src_in_bind, &tnew, npath, rv);
 }
 
+/* link/rename between /dev/shm names are the IPC broker's (shm.h);
+ * between a name and anything else, EXDEV, as across filesystems.
+ * Fetches both paths into slots 0 and 2. Returns 1 with *rv set when
+ * handled. */
+static int shm_two(struct tawcroot_path_scratch *scratch, const char *oldp,
+		   const char *newp, int rename, unsigned int rflags, long *rv)
+{
+	long e = tawcroot_fs_fetch_path(scratch, 0, oldp);
+	if (!e) e = tawcroot_fs_fetch_path(scratch, 2, newp);
+	if (e) {
+		*rv = e;
+		return 1;
+	}
+	const char *on, *nn;
+	int ok = tawcroot_fs_classify_shm(scratch->buf[0], &on);
+	int nk = tawcroot_fs_classify_shm(scratch->buf[2], &nn);
+	if (ok == SHM_PEEK_NONE && nk == SHM_PEEK_NONE) return 0;
+	if (ok == SHM_PEEK_NAME && nk == SHM_PEEK_DIR)
+		*rv = rename ? TAWC_EISDIR : TAWC_EEXIST;
+	else if (ok != SHM_PEEK_NAME || nk != SHM_PEEK_NAME)
+		*rv = TAWC_EXDEV;
+	else if (rflags & ~(unsigned int)(RENAME_NOREPLACE | RENAME_EXCHANGE))
+		*rv = TAWC_EINVAL;
+	else if ((rflags & RENAME_NOREPLACE) && (rflags & RENAME_EXCHANGE))
+		*rv = TAWC_EINVAL;
+	else
+		*rv = tawcroot_shm_link(on, nn, rename, (int)rflags);
+	return 1;
+}
+
 /* Order matters (link-emulation.md "linkat source detection"): an
  * emulated-name or store-resident source is detected BEFORE the host
  * attempt — a host link of the token symlink (lnk_file may be allowed)
@@ -195,17 +225,23 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 						 flags);
 	}
 
+	if (flags & ~(0x400 /*AT_SYMLINK_FOLLOW*/ | AT_EMPTY_PATH))
+		return TAWC_EINVAL;
+	long rv;
+	if (shm_two(scratch, oldpath, (const char *)(uintptr_t)args->d, 0, 0,
+		    &rv))
+		return rv;
 	/* The source translates as a read so told.ro is learnt; refusing
 	 * it is the EXDEV below. */
 	struct fs_path told, tnew;
-	long e = tawcroot_fs_translate_at(scratch, 0, (int)args->a, oldpath,
-					  follow ? TAWCROOT_PATH_FOLLOW
-						 : TAWCROOT_PATH_NOFOLLOW,
-					  TAWCROOT_PATH_INTENT_READ, &told);
-	if (!e) e = tawcroot_fs_translate_at(scratch, 2, (int)args->c,
-					     (const char *)(uintptr_t)args->d,
-					     TAWCROOT_PATH_PARENT_CREATE,
-					     TAWCROOT_PATH_INTENT_WRITE, &tnew);
+	long e = tawcroot_fs_translate_local(scratch, 0, (int)args->a,
+					     follow ? TAWCROOT_PATH_FOLLOW
+						    : TAWCROOT_PATH_NOFOLLOW,
+					     TAWCROOT_PATH_INTENT_READ, &told);
+	if (!e) e = tawcroot_fs_translate_local(scratch, 2, (int)args->c,
+						TAWCROOT_PATH_PARENT_CREATE,
+						TAWCROOT_PATH_INTENT_WRITE,
+						&tnew);
 	if (e) return e;
 	/* Root operands go to the kernel as "." (EPERM / EEXIST). */
 	const char *opath = tawcroot_fs_arg(&told);
@@ -221,7 +257,6 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * and emulated_leaf upgrade), or a token name would be linked as a
 	 * plain symlink. */
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
-	long rv;
 	if (told.fd == tawcroot_store_link_fd && told.fd >= 0) {
 		/* The resolver followed a token; a residual '/' used it
 		 * as a directory. */
@@ -328,13 +363,16 @@ static long do_renameat(int olddirfd, const char *oldpath,
 			unsigned int rflags)
 {
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	long rv;
+	if (shm_two(scratch, oldpath, newpath, 1, rflags, &rv)) return rv;
 	struct fs_path told, tnew;
-	long e = tawcroot_fs_translate_at(scratch, 0, olddirfd, oldpath,
-					  TAWCROOT_PATH_PARENT_REMOVE,
-					  TAWCROOT_PATH_INTENT_WRITE, &told);
-	if (!e) e = tawcroot_fs_translate_at(scratch, 2, newdirfd, newpath,
-					     TAWCROOT_PATH_PARENT_CREATE,
-					     TAWCROOT_PATH_INTENT_WRITE, &tnew);
+	long e = tawcroot_fs_translate_local(scratch, 0, olddirfd,
+					     TAWCROOT_PATH_PARENT_REMOVE,
+					     TAWCROOT_PATH_INTENT_WRITE, &told);
+	if (!e) e = tawcroot_fs_translate_local(scratch, 2, newdirfd,
+						TAWCROOT_PATH_PARENT_CREATE,
+						TAWCROOT_PATH_INTENT_WRITE,
+						&tnew);
 	if (e) return e;
 	/* Root operands go to the kernel as "." (EBUSY / EEXIST). */
 	const char *opath = tawcroot_fs_arg(&told);

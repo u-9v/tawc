@@ -46,3 +46,18 @@ Expected shape, for spotting regressions:
   chain). Sanity check, not a comparison.
 - `readdir_entries`: near-native for everyone; tawcroot pays a
   little for dirent filtering.
+
+## 2026-12-07 — trapped fork (branch tawcroot-ipc-and-blocking)
+
+Host x86_64, uninstrumented builds, static guest. Fork-like `clone` is
+now trapped (the child drops its parent's IPC broker connection before
+any guest code; notes/tawcroot/ipc-broker.md).
+
+| workload | main | branch |
+|---|---|---|
+| fork + `_exit` + wait (3000×) | ~139 µs | ~150 µs (native 64) |
+| run-perf `fork_exec_wait` | ~425 µs | ~465 µs |
+| `open_read_close`, `stat`, `getpid` | — | unchanged (within noise) |
+
+The extra ~8–10 µs per fork is the trap's signal round trip plus
+copy-on-write faults on the handler stack in parent and child.

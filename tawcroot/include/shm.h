@@ -1,40 +1,34 @@
-/* In-handler emulation of POSIX `/dev/shm`.
+/* POSIX `/dev/shm` emulation.
  *
  * Android's /dev has no /dev/shm, and we run rootless without the
- * privilege to mount tmpfs. Instead of binding an app-private dir
- * (which makes "shm" disk-backed, see the deleted issue
- * tawcroot-dev-shm-disk-backed.md), the SIGSYS handler intercepts
- * path-bearing syscalls under /dev/shm/ and routes them to a small
- * (name → memfd) table. Guests see real POSIX shm semantics:
+ * privilege to mount tmpfs. The SIGSYS handler intercepts path-bearing
+ * syscalls under /dev/shm/ and routes them to the IPC broker (ipc.h),
+ * which keeps the rootfs's name → segment table, so every process sees
+ * the same names:
  *
- *   - shm_open creates a memfd_create-backed segment, returns a fd.
- *   - mmap/ftruncate/read/write/mremap/mprotect/munmap on the
- *     returned fd are real syscalls on a real kernel object — no
- *     handler involvement.
- *   - shm_unlink drops the name; the segment lives until the last
- *     fd closes (kernel refcount).
- *   - stat/access on /dev/shm and /dev/shm/<name> return synthetic
- *     answers consistent with the table contents.
- *
- * The internal memfd we keep is `!CLOEXEC` so it survives the
- * --exec-child re-exec dance — the exec_handler ferries (name, fd)
- * pairs through `exec_state`, and the new tawcroot incarnation
- * re-registers them, preserving cross-process visibility for
- * fork+execve patterns (Mozilla parent → content IPC).
+ *   - shm_open creates a memfd-backed segment in the broker and hands
+ *     the guest an fd for it: its own description where the kernel
+ *     lets us reopen it, the broker's otherwise.
+ *   - mmap/ftruncate/read/write/... on that fd are real syscalls on a
+ *     real kernel object — no handler involvement.
+ *   - unlink, link and rename act on the names; a segment lives until
+ *     its last fd closes (kernel refcount).
+ *   - stat/access on /dev/shm and /dev/shm/<name> are synthesized from
+ *     the broker's segment.
  *
  * Narrower-mode reopens: Android SELinux denies `open` on the app's
  * own memfds, so an O_RDONLY reopen via /proc/self/fd can't get a
- * read-only description. When that happens and the segment is still
- * private to the caller (no other fd, no mapping), it is migrated to
- * an unnamed O_TMPFILE under the rootfs dir, which /proc/self/fd CAN
- * reopen. Only segments that ask for a narrower mode pay the
- * file-backing cost. Guest memfds reopened via /proc/self/fd/<n> get
- * the same treatment (Firefox's HaveMemfd probe + freezable regions).
- * Migrated files carry their seals in the mode bits (see
+ * read-only description. When that happens and no other process ever
+ * received the segment from the broker, and nothing in this process
+ * maps it, it is migrated to an unnamed O_TMPFILE (which /proc/self/fd
+ * CAN reopen): every fd of ours naming it is swapped in place, and the
+ * broker's too, while the broker holds other opens of the name. A
+ * segment another process holds keeps the broker's O_RDWR description.
+ * Only segments that ask for a narrower mode pay the file-backing cost.
+ * Guest memfds reopened via /proc/self/fd/<n> get the same treatment,
+ * locally (Firefox's HaveMemfd probe + freezable regions). Migrated
+ * files carry their seals in the mode bits (see
  * tawcroot_shm_seal_fcntl); enforcement is advisory.
- *
- * Async-signal-safe: a tiny spinlock guards the table; no malloc,
- * no libc.
  */
 
 #pragma once
@@ -42,16 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TAWCROOT_SHM_MAX        64
 #define TAWCROOT_SHM_NAME_MAX   255
-
-struct tawcroot_shm_entry {
-	int  in_use;       /* 0 = free; 1 = active                     */
-	int  fd;           /* internal memfd at high reserved range    */
-	int  guest_fd;     /* fd handed out at create, -1 if unknown   */
-	int  pid;          /* process that created it (guest_fd owner) */
-	char name[TAWCROOT_SHM_NAME_MAX + 1];
-};
 
 /* If `path` is `/dev/shm/<name>` with non-empty name, returns a
  * pointer to <name> within `path`. Returns NULL otherwise. The
@@ -76,10 +61,14 @@ long tawcroot_shm_migrate_guest_memfd(int fd);
  * call through. */
 int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret);
 
-/* Drop a name from the table. Returns 0 / -ENOENT. The internal
- * memfd is closed; the segment survives if the guest still holds
- * its dup. */
+/* shm_unlink, and link/rename between two names (`rflags`:
+ * RENAME_NOREPLACE / RENAME_EXCHANGE). 0 / -errno. */
 long tawcroot_shm_unlink(const char *name);
+long tawcroot_shm_link(const char *old, const char *nw, int rename,
+		       int rflags);
+
+/* A fork child: a parent thread may have held the open lock. */
+void tawcroot_shm_after_fork(void);
 
 /* Synthesize a stat for /dev/shm itself or for /dev/shm/<name>
  * (struct stat: the kernel newfstatat layout). */
@@ -94,18 +83,3 @@ long tawcroot_shm_statx_name(const char *name, struct statx *out,
  * Mode bits ignored — fake-root, everything readable/writable. */
 long tawcroot_shm_access_dir(void);
 long tawcroot_shm_access_name(const char *name);
-
-/* exec_state ferry. The writer snapshots all live entries — name
- * BYTES included — in one lock acquisition, so concurrent shm ops on
- * other threads can neither shift indices nor mutate a name between
- * export and serialization. The reader re-registers them after the
- * new tawcroot incarnation re-establishes its rootfs view. Fds carry
- * across execveat because they are non-CLOEXEC. */
-size_t tawcroot_shm_export_all(char (*names_out)[TAWCROOT_SHM_NAME_MAX + 1],
-			       int *fds_out, size_t cap);
-long   tawcroot_shm_register(const char *name, int fd);
-
-/* Reset the table to empty. Called from --exec-child before
- * re-registration so a stale BSS init doesn't leak entries from a
- * previous incarnation that wasn't a fresh process. */
-void tawcroot_shm_reset(void);

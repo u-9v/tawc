@@ -14,6 +14,8 @@
  * into x5. Each move clobbers a register only after its previous use.
  */
 
+#include "handoff_nr.h"
+
 	.text
 
 	.global tawcroot_raw_syscall
@@ -36,6 +38,25 @@ tawcroot_raw_syscall_insn:
 tawcroot_raw_syscall_ret:
 	ret
 	.size tawcroot_raw_syscall, .-tawcroot_raw_syscall
+
+	/* Handoff trampoline: see the x86_64 twin. The result stays in
+	 * x0, which the kernel's seccomp rollback leaves in place for the
+	 * marker trap. */
+	.global tawcroot_handoff_insn
+	.hidden tawcroot_handoff_insn
+	.type   tawcroot_handoff_insn, %function
+tawcroot_handoff_insn:
+	svc     #0
+	.global tawcroot_handoff_ret
+	.hidden tawcroot_handoff_ret
+tawcroot_handoff_ret:
+	mov     x8, #TAWC_HANDOFF_MARKER_NR
+	svc     #0
+	.global tawcroot_handoff_marker_ret
+	.hidden tawcroot_handoff_marker_ret
+tawcroot_handoff_marker_ret:
+	brk     #0
+	.size tawcroot_handoff_insn, .-tawcroot_handoff_insn
 
 	/* tawcroot_raw_syscall_off_stack(nr, a, b, release) — see
 	 * raw_sys.h and the x86_64 twin. The stub's `ret` goes through

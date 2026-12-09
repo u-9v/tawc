@@ -31,6 +31,8 @@
  * The shift order is chosen so we never clobber a source before its read.
  */
 
+#include "handoff_nr.h"
+
 	.text
 
 	.global tawcroot_raw_syscall
@@ -54,6 +56,33 @@ tawcroot_raw_syscall_insn:
 tawcroot_raw_syscall_ret:
 	ret
 	.size tawcroot_raw_syscall, .-tawcroot_raw_syscall
+
+	/* Handoff trampoline (include/resume.h). The handler points the
+	 * saved PC at tawcroot_handoff_insn with the call's number and
+	 * arguments in the syscall registers and SP below a save block,
+	 * then sigreturns: the call runs here, in guest context, with the
+	 * guest's mask, and the filter allows it by its IP
+	 * (tawcroot_handoff_ret, the second allowlisted address). Restarts
+	 * rewind onto the same instruction. The result then goes to rdi
+	 * and the marker (an unconditionally trapped number, from an IP
+	 * the filter does not allow) traps back into the handler, which
+	 * finishes the call and restores the guest's registers. */
+	.global tawcroot_handoff_insn
+	.hidden tawcroot_handoff_insn
+	.type   tawcroot_handoff_insn, @function
+tawcroot_handoff_insn:
+	syscall
+	.global tawcroot_handoff_ret
+	.hidden tawcroot_handoff_ret
+tawcroot_handoff_ret:
+	mov     %rax, %rdi
+	mov     $TAWC_HANDOFF_MARKER_NR, %eax
+	syscall
+	.global tawcroot_handoff_marker_ret
+	.hidden tawcroot_handoff_marker_ret
+tawcroot_handoff_marker_ret:
+	ud2
+	.size tawcroot_handoff_insn, .-tawcroot_handoff_insn
 
 	/* tawcroot_raw_syscall_off_stack(nr, a, b, release) — see
 	 * raw_sys.h. Reuses the stub's syscall instruction, so the

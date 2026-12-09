@@ -9,6 +9,7 @@
 #include "dispatch.h"
 #include "errno_neg.h"
 #include "raw_sys.h"
+#include "resume.h"
 #include "syscalls_fs.h"
 #include "syscalls_fs_internal.h"
 #include "sysnr.h"
@@ -141,51 +142,100 @@ static long handle_mknod(const tawcroot_syscall_args *args, ucontext_t *uc)
  * the modern sibling it allows, never the legacy NR (a nested SIGSYS
  * kills). Untrapped they'd be ENOSYS. */
 
-/* poll → ppoll: negative timeout is NULL (infinite). The remaining-time
- * write-back to our stack copy is dropped. */
+/* The waits below run as handoffs (resume.h) of their modern sibling,
+ * in guest context, so signals and restarts are the kernel's; only a
+ * zero timeout, which can't block, completes in the handler. With no
+ * handoff slot they return -EINTR, which a wait may always do. */
+
+struct kts { long tv_sec; long tv_nsec; };
+struct ktv { long tv_sec; long tv_usec; };
+
+static long wait_handoff(ucontext_t *uc, long nr, long a[6], int ts_arg,
+			 const struct kts *ts, int post)
+{
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0) return TAWC_EINTR;
+	size_t len = 0;
+	if (ts) {
+		__builtin_memcpy(h.scratch, ts, sizeof *ts);
+		a[ts_arg] = (long)(uintptr_t)h.scratch;
+		len = sizeof *ts;
+	}
+	return tawcroot_handoff_commit(uc, &h, nr, a, post, len);
+}
+
+/* poll → ppoll: a negative timeout is NULL (infinite). ppoll updates
+ * the scratch timespec, so a restart keeps the remaining time like
+ * poll's restart block. */
 static long handle_poll(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
-	long fds_p   = args->a;
-	long nfds    = args->b;
-	int  tmo_ms  = (int)args->c;
-	if (tmo_ms < 0) {
-		return TAWC_RAW(TAWC_SYS_ppoll, fds_p, nfds, 0, 0, 8, 0);
-	}
-	struct { long tv_sec; long tv_nsec; } ts = {
-		(long)tmo_ms / 1000,
-		(long)(tmo_ms % 1000) * 1000000L,
-	};
-	return TAWC_RAW(TAWC_SYS_ppoll, fds_p, nfds, (long)&ts, 0, 8, 0);
+	long fds_p = args->a, nfds = args->b;
+	int tmo_ms = (int)args->c;
+	struct kts ts = { (long)tmo_ms / 1000,
+			  (long)(tmo_ms % 1000) * 1000000L };
+	if (tmo_ms == 0)
+		return TAWC_RAW(TAWC_SYS_ppoll, fds_p, nfds, (long)&ts, 0, 8, 0);
+	long a[6] = { fds_p, nfds, 0, 0, 8, 0 };
+	return wait_handoff(uc, TAWC_SYS_ppoll, a, 2, tmo_ms < 0 ? 0 : &ts,
+			    TAWC_HANDOFF_POST_NONE);
 }
 
 /* epoll_wait → epoll_pwait (mio treats ENOSYS as fatal). */
 static long handle_epoll_wait(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
-	return TAWC_RAW(TAWC_SYS_epoll_pwait,
-	                args->a, args->b, args->c, args->d, 0, 8);
+	long a[6] = { args->a, args->b, args->c, args->d, 0, 8 };
+	if ((int)args->d == 0)
+		return TAWC_RAW(TAWC_SYS_epoll_pwait, a[0], a[1], a[2], a[3],
+				a[4], a[5]);
+	return wait_handoff(uc, TAWC_SYS_epoll_pwait, a, 0, 0,
+			    TAWC_HANDOFF_POST_NONE);
 }
 
-/* select → pselect6. Legacy select's remaining-time write-back is
- * dropped, as for poll. */
-static long handle_select(const tawcroot_syscall_args *args, ucontext_t *uc)
+/* select → pselect6. Linux select writes the remaining time back to
+ * the guest's timeval; the post phase converts pselect6's updated
+ * timespec. Like the kernel, a failed write-back is ignored. */
+static long select_post(ucontext_t *uc, long rv,
+			const tawcroot_syscall_args *orig, void *scratch,
+			size_t len)
 {
 	(void)uc;
+	if (len < sizeof(struct kts) || !orig->e) return rv;
+	const struct kts *ts = scratch;
+	struct ktv tv = { ts->tv_sec, ts->tv_nsec / 1000 };
+	(void)tawc_copy_to_guest((void *)(uintptr_t)orig->e, &tv, sizeof tv);
+	return rv;
+}
+
+static long handle_select(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
+	long a[6] = { args->a, args->b, args->c, args->d, 0, 0 };
 	if (args->e == 0)
-		return TAWC_RAW(TAWC_SYS_pselect6, args->a, args->b,
-		                args->c, args->d, 0, 0);
-	struct { long tv_sec; long tv_usec; } tv;
+		return wait_handoff(uc, TAWC_SYS_pselect6, a, 0, 0,
+				    TAWC_HANDOFF_POST_NONE);
+	struct ktv tv;
 	long cr = tawc_copy_from_guest(&tv, sizeof tv, (const void *)args->e);
 	if (cr < 0) return cr;
 	/* select normalizes an overflowing tv_usec; pselect6 would EINVAL. */
 	if (tv.tv_sec < 0 || tv.tv_usec < 0) return TAWC_EINVAL;
-	struct { long tv_sec; long tv_nsec; } ts = {
+	struct kts ts = {
 		tv.tv_sec + tv.tv_usec / 1000000L,
 		(tv.tv_usec % 1000000L) * 1000L,
 	};
-	return TAWC_RAW(TAWC_SYS_pselect6, args->a, args->b, args->c,
-	                args->d, (long)&ts, 0);
+	if (ts.tv_sec == 0 && ts.tv_nsec == 0)
+		return TAWC_RAW(TAWC_SYS_pselect6, a[0], a[1], a[2], a[3],
+				(long)&ts, 0);
+	return wait_handoff(uc, TAWC_SYS_pselect6, a, 4, &ts,
+			    TAWC_HANDOFF_POST_SELECT);
+}
+
+/* pause → ppoll with no fds, timeout or mask: it returns -EINTR after
+ * a handler ran and restarts otherwise, which is pause. */
+static long handle_pause(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
+	(void)args;
+	long a[6] = { 0, 0, 0, 0, 8, 0 };
+	return wait_handoff(uc, TAWC_SYS_ppoll, a, 0, 0,
+			    TAWC_HANDOFF_POST_NONE);
 }
 
 static long handle_pipe(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -247,6 +297,8 @@ void tawcroot_legacy_x86_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_poll,        handle_poll);
 	tawcroot_dispatch_install(TAWC_SYS_epoll_wait,  handle_epoll_wait);
 	tawcroot_dispatch_install(TAWC_SYS_select,      handle_select);
+	tawcroot_dispatch_install(TAWC_SYS_pause,       handle_pause);
+	tawcroot_handoff_register_post(TAWC_HANDOFF_POST_SELECT, select_post);
 	tawcroot_dispatch_install(TAWC_SYS_pipe,        handle_pipe);
 	tawcroot_dispatch_install(TAWC_SYS_eventfd,     handle_eventfd);
 	tawcroot_dispatch_install(TAWC_SYS_signalfd,    handle_signalfd);

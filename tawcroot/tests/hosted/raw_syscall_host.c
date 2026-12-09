@@ -96,3 +96,17 @@ __asm__(".text\n"
 	"	svc #0\n"
 	"	brk #0\n");
 #endif
+
+/* The handoff trampoline's labels (src/arch/<arch>_stub.S): resume.c
+ * and filter.c take their addresses; nothing in the hosted tests
+ * branches to them. */
+__asm__(".text\n"
+	".globl tawcroot_handoff_insn\ntawcroot_handoff_insn:\n"
+	".globl tawcroot_handoff_ret\ntawcroot_handoff_ret:\n"
+	".globl tawcroot_handoff_marker_ret\ntawcroot_handoff_marker_ret:\n"
+#if defined(__x86_64__)
+	"ud2\n"
+#else
+	"brk #0\n"
+#endif
+	);

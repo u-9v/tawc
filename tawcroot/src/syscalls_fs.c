@@ -26,6 +26,8 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
+#include "resume.h"
+#include "rescue.h"
 #include "shm.h"
 #include "syscalls_fs.h"
 #include "syscalls_fs_internal.h"
@@ -316,9 +318,66 @@ static long open_emulated_leaf(const struct fs_path *t, int flags, int mode)
 			   flags & ~(O_CREAT | O_EXCL), mode);
 }
 
+/* Opens that can wait without bound: a FIFO (for a peer) or a char
+ * device (a tty's carrier, a driver's own wait), without O_NONBLOCK.
+ * One fstatat probe on the opens that can reach an existing object;
+ * the rest pay nothing. A FIFO swapped in after the probe opens in the
+ * handler, as before. */
+static int open_may_block(int fd, const char *p, int flags)
+{
+	if (flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) return 0;
+	if ((flags & TAWC_O_TMPFILE) == TAWC_O_TMPFILE) return 0;
+	if ((flags & O_CREAT) && (flags & O_EXCL)) return 0;
+	struct stat st;
+	if (TAWC_RAW(TAWC_SYS_fstatat, fd, (long)p, (long)&st,
+		     (flags & O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0, 0, 0) != 0)
+		return 0;
+	/* Memory devices (null, zero, random, ...) never wait. */
+	if (S_ISCHR(st.st_mode) && ((st.st_rdev >> 8) & 0xfff) == 1)
+		return 0;
+	return S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode);
+}
+
+struct open_scratch {
+	uint32_t erofs_creat_retry;
+	char     path[TAWCROOT_HANDOFF_SCRATCH_MAX - sizeof(uint32_t)];
+};
+
+static long open_post(ucontext_t *uc, long rv,
+		      const tawcroot_syscall_args *orig, void *scratch,
+		      size_t len)
+{
+	const struct open_scratch *sc = scratch;
+	if (rv == TAWC_EACCES) return tawcroot_rescue_retry(orig, uc, rv);
+	if (len >= sizeof sc->erofs_creat_retry && sc->erofs_creat_retry &&
+	    rv == TAWC_ENOENT)
+		return TAWC_EROFS;
+	return rv;
+}
+
+/* Hand the open off (resume.h); 0 when it doesn't fit or there is no
+ * slot, and the open completes in the handler. */
+static long open_handoff(ucontext_t *uc, const struct fs_path *t,
+			 const char *p, int flags, int mode, int erofs_retry)
+{
+	size_t n = 0;
+	while (p[n]) n++;
+	if (n >= sizeof(((struct open_scratch *)0)->path)) return 0;
+	struct tawc_handoff h;
+	if (tawcroot_handoff_begin(&h) < 0) return 0;
+	struct open_scratch *sc = h.scratch;
+	sc->erofs_creat_retry = (uint32_t)erofs_retry;
+	for (size_t i = 0; i <= n; i++) sc->path[i] = p[i];
+	const long a[6] = { t->fd, (long)(uintptr_t)sc->path, flags, mode,
+			    0, 0 };
+	return tawcroot_handoff_commit(uc, &h, TAWC_SYS_openat, a,
+				       TAWC_HANDOFF_POST_OPEN,
+				       offsetof(struct open_scratch, path) +
+					       n + 1);
+}
+
 static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
 	int dirfd = (int)args->a;
 	int flags = (int)args->c;
 	int mode  = (int)args->d;
@@ -405,6 +464,12 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if ((flags & O_NOFOLLOW) && (flags & O_PATH)) {
 		long ofd = open_emulated_leaf(&t, flags, mode);
 		if (ofd != TAWC_ENOENT) return ofd;
+	}
+
+	/* Blocking opens wait in guest context. */
+	if (open_may_block(t.fd, p, flags)) {
+		long h = open_handoff(uc, &t, p, flags, mode, erofs_creat_retry);
+		if (h != 0) return h;
 	}
 
 	long fd = tawc_openat(t.fd, p, flags, mode);
@@ -884,14 +949,35 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 	void *out = (void *)(uintptr_t)args->b;
 	if (!out) return TAWC_EFAULT;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	struct fs_path t;
-	long e = tawcroot_fs_translate_at(scratch, 0, AT_FDCWD,
-					  (const char *)(uintptr_t)args->a,
-					  TAWCROOT_PATH_FOLLOW,
-					  TAWCROOT_PATH_INTENT_READ, &t);
-	if (!e) e = tawcroot_fs_proc_path(scratch, t.fd, tawcroot_fs_arg(&t));
+	long e = tawcroot_fs_fetch_path(scratch, 0,
+					(const char *)(uintptr_t)args->a);
 	if (e) return e;
 	struct tawc_statfs64 local;
+	/* /dev/shm is the memfd mount: its numbers come from a probe
+	 * memfd (Python's multiprocessing heap checks free space). */
+	const char *shm_name;
+	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
+	if (kind != SHM_PEEK_NONE) {
+		if (kind == SHM_PEEK_NAME) {
+			long a = tawcroot_shm_access_name(shm_name);
+			if (a < 0) return a;
+		}
+		long pfd = tawc_memfd_create("tawcroot-statfs-probe",
+					     MFD_CLOEXEC);
+		if (pfd < 0) return pfd;
+		long rv = TAWC_RAW(TAWC_SYS_fstatfs, pfd, (long)&local, 0, 0,
+				   0, 0);
+		tawc_close((int)pfd);
+		if (rv != 0) return rv;
+		long ce = tawc_copy_to_guest(out, &local, sizeof local);
+		return ce < 0 ? ce : 0;
+	}
+	struct fs_path t;
+	e = tawcroot_fs_translate_local(scratch, 0, AT_FDCWD,
+					TAWCROOT_PATH_FOLLOW,
+					TAWCROOT_PATH_INTENT_READ, &t);
+	if (!e) e = tawcroot_fs_proc_path(scratch, t.fd, tawcroot_fs_arg(&t));
+	if (e) return e;
 	long rv = TAWC_RAW(TAWC_SYS_statfs, (long)scratch->buf[2],
 			   (long)&local, 0, 0, 0, 0);
 	if (rv != 0) return rv;
@@ -903,6 +989,7 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 void tawcroot_fs_register(void)
 {
 	tawcroot_dispatch_install(TAWC_SYS_openat,      handle_openat);
+	tawcroot_handoff_register_post(TAWC_HANDOFF_POST_OPEN, open_post);
 	tawcroot_dispatch_install(TAWC_SYS_readlinkat,  handle_readlinkat);
 	/* ENOSYS sends every caller back to the *at calls we translate;
 	 * untrapped they would resolve against the host. */

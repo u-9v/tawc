@@ -9,6 +9,7 @@
 
 #include "errno_neg.h"
 #include "exec_state.h"
+#include "ipc.h"
 #include "identity.h"
 #include "loader_elf.h"
 #include "loader_exec.h"
@@ -239,9 +240,6 @@ void tawcroot_loader_exec_child(int state_fd)
 			.bind_ro          = st.bind_ro,
 			.n_binds          = st.n_binds,
 			.store_host_path  = st.store_host,
-			.shm_names        = st.shm_name,
-			.shm_fds          = st.shm_fd,
-			.n_shm            = st.n_shm,
 			.sigmask          = st.sigmask & ~SIGSYS_BIT,
 		};
 		tawcroot_supervisor_init(&sa);
@@ -257,6 +255,8 @@ void tawcroot_loader_exec_child(int state_fd)
 	/* After supervisor_init, whose dispatch init resets identity to
 	 * root: a guest that dropped privileges stays dropped. */
 	if (st.has_identity) tawcroot_identity_load(&st.identity);
+	tawcroot_ipc_set_key(st.ipc_key_dev, st.ipc_key_ino);
+	if (st.ipc_fd >= 0) tawcroot_ipc_after_exec(st.ipc_fd);
 
 	load_and_jump(st.exec_fd, st.path, (int)st.argc, argv_buf, envp_buf);
 }

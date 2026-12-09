@@ -2,8 +2,8 @@
  *
  * tawcroot keeps a handful of long-lived fds open across guest
  * execution: the rootfs O_PATH fd, one O_PATH fd per `-b src:dst`
- * bind, the linkstore dirfds, tier-3 socket parent dirs, and the shm
- * segments. If the guest can `close()` those, our handler's `*at` calls
+ * bind, the linkstore dirfds, tier-3 socket parent dirs, and the IPC
+ * broker connection and wake fds. If the guest can `close()` those, our handler's `*at` calls
  * start failing, *or worse* — the kernel could later assign that slot
  * to a guest-opened file, after which our path translator would route
  * guest opens through whatever inode the guest chose.
@@ -40,10 +40,10 @@
 
 #define TAWCROOT_RESERVED_FD_BASE 1000
 
-/* Cap on simultaneously reserved fds: rootfs (1) + binds (TAWCROOT_MAX_BINDS).
- * Sized generously above the 8 we ship today. Only matters as the BPF
- * filter generator's array bound; runtime growth is the bind table's. */
-#define TAWCROOT_MAX_RESERVED_FDS 64
+/* Cap on simultaneously reserved fds: rootfs, binds, link store,
+ * socket parents (16), the IPC broker connection and its per-thread
+ * wake fds (32). */
+#define TAWCROOT_MAX_RESERVED_FDS 96
 
 /* Tombstone: a slot whose fd has been given up (tawcroot_fd_forget_
  * reserved). Any value below TAWCROOT_RESERVED_FD_BASE means "not a
@@ -53,7 +53,7 @@
 #define TAWCROOT_RESERVED_FD_NONE (-1)
 
 /* The set of fds tawcroot has reserved (rootfs + bind sources, linkstore,
- * socket parents, shm segments). Slots in [0, tawcroot_n_reserved_fds)
+ * socket parents, IPC broker fds). Slots in [0, tawcroot_n_reserved_fds)
  * hold either a live fd (>= TAWCROOT_RESERVED_FD_BASE) or
  * TAWCROOT_RESERVED_FD_NONE; the count is a high-water mark that only
  * grows, and freed slots are reused in place. The SIGSYS handler reads
@@ -87,13 +87,13 @@ static inline int tawcroot_fd_is_reserved(int fd)
  * invisible to tawcroot_fd_is_reserved (i.e. not actually protected);
  * the original fd is left open in that case. Call BEFORE the seccomp
  * filter goes up (close/fcntl would otherwise trap into a not-yet-
- * registered handler); post-init callers (chroot, shm, lazy linkstore
+ * registered handler); post-init callers (chroot, IPC, lazy linkstore
  * fds) go through the raw stub, which the filter allowlists. */
 long tawcroot_fd_reserve(int fd);
 
 /* Record `fd` — already at or above the base — in the table: 0, or
- * -ENOSPC when every slot is live. The one publication path (shm places
- * its own non-CLOEXEC dup and records it here). */
+ * -ENOSPC when every slot is live. The one publication path (an exec'd
+ * image adopts its carried IPC connection here). */
 long tawcroot_fd_record_reserved(int fd);
 
 /* Drop `fd` from the table, freeing its slot for reuse. Call BEFORE

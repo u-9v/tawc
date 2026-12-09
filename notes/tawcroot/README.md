@@ -36,9 +36,10 @@ This design + implementation note is split across:
 
 - [overview.md](overview.md) — language choice, why not proot, expansion goals, and what tawcroot explicitly is not.
 - [architecture.md](architecture.md) — architecture overview, process layout, fd protection, re-exec state handoff.
-- [sigsys-handler.md](sigsys-handler.md) — the `SIGSYS` handler: guest memory access, saved registers, issuing host syscalls, non-PIE, threading/`vfork`, signal/seccomp control, async-signal-safety, coding conventions.
+- [sigsys-handler.md](sigsys-handler.md) — the `SIGSYS` handler: guest memory access, saved registers, issuing host syscalls, non-PIE, threading/`vfork`, signal/seccomp control, async-signal-safety, coding conventions, blocking calls (rewind, handoff).
 - [path-translation.md](path-translation.md) — translation rules, which syscalls need trapping, `execve`, `/proc/self/exe`, `/proc/<pid>/fd/<n>` and `getcwd` reverse translation, chroot emulation.
 - [link-emulation.md](link-emulation.md) — full hardlink emulation: the `distros/<id>/tawcroot/` link store format, locking/intent crash safety, O_TMPFILE publish, accepted deviations.
+- [ipc-broker.md](ipc-broker.md) — SysV IPC (msg, sem, shm) through a per-rootfs broker process: rendezvous, lifetime, protocol, waits, divergences.
 - [seccomp-filter.md](seccomp-filter.md) — the generated filter, stacking with Android's, installation and the re-exec design.
 - [bootstrap-and-modules.md](bootstrap-and-modules.md) — how the app invokes tawcroot, `/dev/shm` emulation, module layout.
 - [build-and-install.md](build-and-install.md) — build integration and installer integration.

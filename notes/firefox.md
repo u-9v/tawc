@@ -59,10 +59,8 @@ raw-syscall stub, return errno before our translation trap, or route
 For tawcroot, `/dev/shm` is emulated in-handler via `memfd_create`
 (`tawcroot/src/shm.c`) — no host bind. `shm_open(3)` calls land in the
 SIGSYS handler, which creates a `memfd_create(MFD_ALLOW_SEALING)`-
-backed segment and hands a fresh dup back to the guest. Cross-process
-visibility for fork+exec patterns (Mozilla parent → content IPC) is
-preserved via the non-CLOEXEC internal fd surviving `execveat` and
-the `exec_state` ferry rebuilding the (name → fd) map in the child.
+backed segment (in the IPC broker, so names are shared by every
+process of the rootfs) and hands an fd for it back to the guest.
 
 ### Memfd read-only reopen
 

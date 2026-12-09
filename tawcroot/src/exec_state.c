@@ -22,8 +22,6 @@ size_t tawcroot_exec_state_extras_bytes(const tawcroot_exec_state_extras *ex)
 	size_t s = opt_len(ex->rootfs_host) + opt_len(ex->store_host);
 	for (uint32_t i = 0; i < ex->n_binds; i++)
 		s += opt_len(ex->bind_src[i]) + opt_len(ex->bind_dst[i]);
-	for (uint32_t i = 0; i < ex->n_shm; i++)
-		s += opt_len(ex->shm_name[i]);
 	return s;
 }
 
@@ -33,6 +31,7 @@ void tawcroot_exec_state_init(tawcroot_exec_state_header *h)
 	h->magic   = TAWCROOT_EXEC_STATE_MAGIC;
 	h->version = TAWCROOT_EXEC_STATE_VERSION;
 	h->exec_fd = -1;
+	h->ipc_fd  = -1;
 }
 
 long tawcroot_exec_state_begin(void *buf, size_t cap, size_t *len,
@@ -83,14 +82,11 @@ long tawcroot_exec_state_put_extras(tawcroot_exec_state_header *h,
                                     void *ctx)
 {
 	if (ex && ex->n_binds > TAWCROOT_EXEC_STATE_MAX_BINDS) return TAWC_E2BIG;
-	if (ex && ex->n_shm   > TAWCROOT_EXEC_STATE_MAX_SHM)   return TAWC_E2BIG;
-	/* Bind and shm strings are required (the reader has no absent
-	 * sentinel for them); reject NULL rather than alias the path. */
+	/* Bind strings are required (the reader has no absent sentinel
+	 * for them); reject NULL rather than alias the path. */
 	if (ex) {
 		for (uint32_t i = 0; i < ex->n_binds; i++)
 			if (!ex->bind_src[i] || !ex->bind_dst[i]) return TAWC_EINVAL;
-		for (uint32_t i = 0; i < ex->n_shm; i++)
-			if (!ex->shm_name[i]) return TAWC_EINVAL;
 	}
 	long r = 0;
 	h->exec_fd = -1;
@@ -109,17 +105,14 @@ long tawcroot_exec_state_put_extras(tawcroot_exec_state_header *h,
 			h->bind_ro[i] = ex->bind_ro ? ex->bind_ro[i] : 0;
 		}
 		h->root_ro = ex->root_ro ? 1 : 0;
-		h->n_shm = ex->n_shm;
-		for (uint32_t i = 0; i < ex->n_shm && !r; i++) {
-			r = emit_opt(emit, ctx, len, ex->shm_name[i],
-			             &h->shm_name_off[i]);
-			h->shm_fd[i] = (uint32_t)ex->shm_fd[i];
-		}
 		if (ex->identity) {
 			h->has_identity = 1;
 			h->identity     = *ex->identity;
 		}
 		h->sigmask = ex->sigmask;
+		h->ipc_key_dev = ex->ipc_key_dev;
+		h->ipc_key_ino = ex->ipc_key_ino;
+		h->ipc_fd = ex->ipc_fd;
 	}
 	if (r < 0) return r;
 	h->string_bytes = (uint32_t)(*len - HDR);
@@ -180,7 +173,6 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	if (h->magic != TAWCROOT_EXEC_STATE_MAGIC) return TAWC_EINVAL;
 	if (h->version != TAWCROOT_EXEC_STATE_VERSION) return TAWC_EINVAL;
 	if (h->n_binds > TAWCROOT_EXEC_STATE_MAX_BINDS) return TAWC_EINVAL;
-	if (h->n_shm   > TAWCROOT_EXEC_STATE_MAX_SHM)   return TAWC_EINVAL;
 	if (buf_size - HDR < h->string_bytes) return TAWC_EINVAL;
 	if (h->has_identity && h->identity.ngroups > TAWC_IDENTITY_NGROUPS)
 		return TAWC_EINVAL;
@@ -201,7 +193,6 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 		REQ(h->bind_src_off[i]);
 		REQ(h->bind_dst_off[i]);
 	}
-	for (uint32_t i = 0; i < h->n_shm; i++) REQ(h->shm_name_off[i]);
 	#undef REQ
 	#undef OPT
 
@@ -225,14 +216,12 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	}
 	#undef OPTSTR
 	out->root_ro = h->root_ro ? 1 : 0;
-	out->n_shm = h->n_shm;
-	for (uint32_t i = 0; i < h->n_shm; i++) {
-		out->shm_name[i] = strings + h->shm_name_off[i];
-		out->shm_fd[i]   = (int)h->shm_fd[i];
-	}
 	out->has_identity = h->has_identity ? 1 : 0;
 	if (h->has_identity) out->identity = h->identity;
 	out->sigmask = h->sigmask;
+	out->ipc_key_dev = h->ipc_key_dev;
+	out->ipc_key_ino = h->ipc_key_ino;
+	out->ipc_fd = h->ipc_fd >= 0 ? h->ipc_fd : -1;
 	return 0;
 }
 

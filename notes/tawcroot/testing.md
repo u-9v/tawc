@@ -112,6 +112,17 @@ clear of the loader's 60..89. `test_prod_no_statx`, `test_exec_limits`
 and `test_prod_root_slash` run host binaries under `-r /` and are
 host-only.
 
+Two suites compare against native Linux case by case (each case runs
+natively on the host, and under tawcroot everywhere; both must exit
+42): `test_signal_waits` (blocking calls vs signals: masked waits,
+locks, accept, FIFO opens, connect/send, legacy waits, termios2, fork
+from a handler; sigsys-handler.md §"Blocking calls") and
+`test_sysv_msg` (SysV message queues through the IPC broker, which
+also checks the broker exits after each case). Cases needing a FIFO or
+a pathname socket skip on device test runs, whose shell domain may not
+create them. The unit test `test_blocking_audit` reads `src/` (host
+only).
+
 ### prodenv
 
 Runs production `libtawcroot.so` through the exec broker's ARGV form

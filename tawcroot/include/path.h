@@ -216,7 +216,8 @@ int tawcroot_view_has_ro(void);
 
 /* Open a guest path O_RDONLY | O_CLOEXEC through the view (the host fs
  * when no rootfs is configured). -EISDIR when it names the rootfs or a
- * bind dst itself. For the loader and the exec probe. */
+ * bind dst itself; -EACCES for anything but a regular file or a
+ * directory, like execve, without opening it. For the loader and the exec probe. */
 long tawcroot_open_in_view(const char *guest_path);
 
 /* /proc/self/exe synthesis. After our manual load the kernel's exe link

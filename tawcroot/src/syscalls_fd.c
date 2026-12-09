@@ -17,6 +17,7 @@
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
+#include "resume.h"
 #include "shm.h"
 #include "sysnr.h"
 #include "tawc_string.h"
@@ -282,7 +283,6 @@ static long handle_fchdir(const tawcroot_syscall_args *args, ucontext_t *uc)
 
 static long handle_fcntl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
 	int fd  = (int)args->a;
 	int op  = (int)args->b;
 	long a3 = args->c;
@@ -291,6 +291,14 @@ static long handle_fcntl(const tawcroot_syscall_args *args, ucontext_t *uc)
 	/* F_DUPFD needs no guard: reserved fds are never free. */
 	long sr;
 	if (tawcroot_shm_seal_fcntl(fd, op, a3, &sr)) return sr;
+	/* A guest fd above the floor traps too: its lock waits run in
+	 * guest context (resume.h), like everyone else's. */
+	if (op == F_SETLKW || op == 38 /* F_OFD_SETLKW */) {
+		const long a[6] = { fd, op, a3, 0, 0, 0 };
+		long h = tawcroot_handoff(uc, TAWC_SYS_fcntl, a,
+					  TAWC_HANDOFF_POST_NONE, 0, 0);
+		if (h != TAWC_EAGAIN) return h;
+	}
 	return TAWC_RAW(TAWC_SYS_fcntl, fd, op, a3, 0, 0, 0);
 }
 
@@ -378,6 +386,16 @@ void tawcroot_fd_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_dup3,        handle_dup3);
 	tawcroot_dispatch_install(TAWC_SYS_fchdir,      handle_fchdir);
 	tawcroot_dispatch_install(TAWC_SYS_fcntl,       handle_fcntl);
+	/* fcntl traps only for what handle_fcntl acts on: reserved fds
+	 * (at or above the floor, like close) and the seal commands shm.c
+	 * emulates. Everything else, F_SETLKW and F_OFD_SETLKW included,
+	 * runs natively, so a lock wait answers signals. */
+	tawcroot_dispatch_trap_if(TAWC_SYS_fcntl, TAWC_TRAP_ARG_GE, 0,
+				  TAWCROOT_RESERVED_FD_BASE);
+	tawcroot_dispatch_trap_if(TAWC_SYS_fcntl, TAWC_TRAP_ARG_EQ, 1,
+				  F_ADD_SEALS);
+	tawcroot_dispatch_trap_if(TAWC_SYS_fcntl, TAWC_TRAP_ARG_EQ, 1,
+				  F_GET_SEALS);
 	tawcroot_dispatch_install(TAWC_SYS_getdents64,  handle_getdents64);
 	tawcroot_ioctl_register();
 #if defined(__x86_64__)

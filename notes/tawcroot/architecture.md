@@ -46,8 +46,7 @@ A `tawcroot` invocation is one Linux process:
 2. **`tawcroot_supervisor_init`** (`supervisor.c`, shared with
    `--exec-child`): open the rootfs `O_PATH|O_DIRECTORY` and reserve the
    fd (below), canonicalise its host path through `/proc/self/fd`, probe
-   usercopy, open each bind source, re-register an inherited `/dev/shm`
-   table, configure the link store, memoise well-known links, fill the
+   usercopy, open each bind source, configure the link store, memoise well-known links, fill the
    dispatch table, install the SIGSYS handler, set the signal mask, and
    stash our own `/proc/self/exe`. Failures exit 90–95.
 3. **`PR_SET_NO_NEW_PRIVS`**, then **the seccomp filter**, generated
@@ -71,7 +70,8 @@ sources, link-store dirs, the `/proc/self/exe` fd used for the re-exec)
 are `O_CLOEXEC`; `--exec-child` re-opens them from the exec state. Two
 deliberate exceptions survive the re-exec: the exec-state memfd and the
 probed ELF fd (the child loads from it, so the file can't change between
-probe and load), plus the `/dev/shm` memfds, which keep their numbers.
+probe and load), plus the IPC broker connection (ipc-broker.md), which
+keeps its number.
 The guest's own fds are not tawcroot's to mark; its `O_CLOEXEC`
 discipline decides what survives.
 
@@ -112,8 +112,8 @@ memfd (`include/exec_state.h`): a fixed versioned header,
 then a string pool with the exec path, a zero hole the shebang argv
 prefix is written back into, the final argv and envp back to back
 (regions, so nothing caps argc/envc), and the extras — rootfs and
-store host paths, every bind (src, dst, ro), the `/dev/shm` table, the
-virtual identity, the probed ELF fd, and the guest's signal mask with
+store host paths, every bind (src, dst, ro), the IPC namespace key and
+broker connection, the virtual identity, the probed ELF fd, and the guest's signal mask with
 SIGSYS as a shadow bit. Writer and reader are the same binary, so there
 is no back-compat; bump the version on any change. The memfd and the probed
 ELF fd stay CLOEXEC until just before the `execveat`, so a sibling

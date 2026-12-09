@@ -16,3 +16,4 @@ extern long tawcroot_raw_syscall(long nr, long a, long b, long c,
 				 long d, long e, long f);
 extern long tawcroot_raw_syscall_off_stack(long nr, long a, long b,
 					   uint8_t *release);
+extern char tawcroot_raw_syscall_ret[];

@@ -3,15 +3,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/stat.h>
+
 #include "dispatch.h"
 #include "fdtab.h"
 #include "filter.h"
 #include "handler.h"
 #include "io.h"
+#include "ipc.h"
 #include "linkstore.h"
 #include "path.h"
 #include "raw_sys.h"
-#include "shm.h"
 #include "supervisor.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
@@ -75,17 +77,6 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 			tawc_io_str(args->bind_dst[i]);
 			tawc_io_str("\n");
 			tawc_exit_group(93);
-		}
-	}
-
-	/* (5) Inherited /dev/shm table: the memfds survived the execveat
-	 * under the same numbers; rebuild the name map and reserve them. */
-	if (args->n_shm > 0) {
-		tawcroot_shm_reset();
-		for (size_t i = 0; i < args->n_shm; i++) {
-			long sr = tawcroot_shm_register(args->shm_names[i],
-			                                args->shm_fds[i]);
-			if (sr < 0) tawc_exit_group(95);
 		}
 	}
 
@@ -219,12 +210,17 @@ void tawcroot_rootfs_init(const char *rootfs,
 		.bind_ro          = bind_ro,
 		.n_binds          = n_binds,
 		.store_host_path  = store,
-		/* No inherited shm at top-level entry. */
-		.shm_names        = 0,
-		.shm_fds          = 0,
-		.n_shm            = 0,
 	};
 	tawcroot_supervisor_init(&sa);
+
+	/* The rootfs names this session's IPC namespace (ipc.h), for good:
+	 * a guest chroot doesn't change it. */
+	{
+		struct stat rst;
+		if (TAWC_RAW(TAWC_SYS_fstat, tawcroot_rootfs_fd, (long)&rst, 0,
+			     0, 0, 0) == 0)
+			tawcroot_ipc_set_key(rst.st_dev, rst.st_ino);
+	}
 
 	/* Age-gated stray-temp sweep — top-level entry only (--exec-child
 	 * runs per guest exec, and guests from OTHER sessions may still

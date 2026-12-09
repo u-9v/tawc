@@ -302,7 +302,8 @@ issue them, so `open`, `creat`, `stat`, `lstat`, `access`, `readlink`,
 to their `*at` handlers, and `poll`, `select`, `epoll_wait`,
 `epoll_create`, `pipe`, `eventfd`, `signalfd`, `inotify_init` are
 forwarded to their modern equivalents (mio aborts on an ENOSYS
-`epoll_wait`). This quietly fixes Android's lp64 legacy-syscall gap
+`epoll_wait`); the waiting ones run as handoffs in guest context
+(sigsys-handler.md §"Blocking calls"). This quietly fixes Android's lp64 legacy-syscall gap
 (notes/proot.md §"Why upstream proot doesn't work on Android x86_64").
 aarch64 has none of these numbers.
 
@@ -317,8 +318,13 @@ Everything else passes through.
 `syscalls_socket.c`. `bind`/`connect`/`sendto`/`sendmsg` forward-translate
 a pathname `sun_path` (the kernel resolves it against the host namespace,
 so gpg-agent's `bind(/root/.gnupg/S.gpg-agent)` would otherwise ENOENT);
-`getsockname`/`getpeername`/`accept`/`accept4` reverse-translate the
-returned address. `bind` is `PARENT_CREATE`; the others `FOLLOW` + READ.
+`getsockname`/`getpeername` reverse-translate the returned address
+(`accept4` is untrapped and x86 `accept` a plain handoff, so a peer
+that bound a pathname shows its host spelling, like `recvfrom`).
+Blocking `connect`/`sendto`/`sendmsg` run as handoffs with the
+translated address in the slot (a tier-3 parent fd is kept in the
+`sock_parents` table, since the call runs after the handler returns).
+The abstract names of the IPC broker are refused (ipc-broker.md). `bind` is `PARENT_CREATE`; the others `FOLLOW` + READ.
 Abstract and non-AF_UNIX addresses pass through.
 
 `sun_path` is 108 bytes and the install prefix eats ~45+, so rendering
@@ -387,7 +393,7 @@ validate its `PT_INTERP`. The exec_state carries the probed ELF as an
 inherited fd (no re-open by path), the final argv, the exec path
 (`AT_EXECFN`, comm, `/proc/self/exe`), the guest's signal mask, the
 virtual identity, and the whole view (rootfs, every bind with its RO
-bit, root RO bit, shm table, link store). `--exec-child` re-opens only
+bit, root RO bit, link store) and the IPC broker connection. `--exec-child` re-opens only
 ld.so, by path. The top-level `-- CMD` goes through the same pipeline,
 so it fails like a shell's exec (127/126). `fexecve` of an fd with no
 path in the view (memfd, unlinked file) execs the fd itself as
@@ -528,8 +534,8 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
   `tawcroot_rootfs_fd`. The old fd is closed and its slot freed when
   the process has one thread (`/proc/self/status`); otherwise it stays
   reserved, since another thread may be translating on it — one slot
-  per such chroot from the 64-slot table (shared with binds, link
-  store, socket parents, shm). A target that is the current root
+  per such chroot from the 96-slot table (shared with binds, link
+  store, socket parents, the IPC broker's fds). A target that is the current root
   (`chroot("/")`) changes nothing and takes no slot.
 - `tawcroot_rootfs_host_path` becomes the new root's kernel-canonical
   path.

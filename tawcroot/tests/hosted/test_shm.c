@@ -44,17 +44,6 @@ static int is_memfd(int fd)
 	return n >= 7 && memcmp(link, "/memfd:", 7) == 0;
 }
 
-/* Guest view of the table's internal fd for `name`. */
-static int internal_fd(const char *name)
-{
-	char names[TAWCROOT_SHM_MAX][TAWCROOT_SHM_NAME_MAX + 1];
-	int fds[TAWCROOT_SHM_MAX];
-	size_t n = tawcroot_shm_export_all(names, fds, TAWCROOT_SHM_MAX);
-	for (size_t i = 0; i < n; i++)
-		if (strcmp(names[i], name) == 0) return fds[i];
-	return -1;
-}
-
 test(hosted_shm_ro_reopen_migrates_to_file)
 {
 	th_view v;
@@ -86,13 +75,8 @@ test(hosted_shm_ro_reopen_migrates_to_file)
 	test_int_eq(pread((int)b, buf, 5, 0), 5);
 	test_str_eq(buf, "HEllo");
 
-	/* Internal fd swapped too, and still inheritable. */
-	int in = internal_fd("seg");
-	test_true(in >= 0);
-	test_false(is_memfd(in));
-	test_int_eq(fcntl(in, F_GETFD) & FD_CLOEXEC, 0);
-
-	/* Later opens reopen the file directly — own descriptions. */
+	/* The broker's segment is the file too: later opens reopen it
+	 * directly — own descriptions. */
 	denied = 0;
 	long c = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/seg",
 			O_RDONLY, 0, 0, 0);
@@ -162,33 +146,59 @@ test(hosted_shm_ro_reopen_fallback_when_mapped)
 	th_teardown(&v);
 }
 
-test(hosted_shm_ro_reopen_fallback_when_duped)
+/* Every fd of ours naming the segment moves with it. */
+test(hosted_shm_ro_reopen_migrates_dups_too)
 {
 	th_view v;
-	th_setup(&v, "shm-fb-dup");
+	th_setup(&v, "shm-dup");
 	tawcroot_test_raw_hook = deny_memfd_reopen;
 	long a = create_fb(test_ctx);
 	int d = dup((int)a);
 	test_true(d >= 0);
-	check_fallback(test_ctx, (int)a);
-	test_true(is_memfd(d));
+	long b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/fb", O_RDONLY,
+			0, 0, 0);
+	test_true(b >= 0);
+	test_int_eq(fcntl((int)b, F_GETFL) & O_ACCMODE, O_RDONLY);
+	test_false(is_memfd((int)a));
+	test_false(is_memfd(d));
+	test_int_eq(write(d, "z", 1), 1);
+	char c = 0;
+	test_int_eq(pread((int)b, &c, 1, 0), 1);
+	test_int_eq(c, 'z');
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/fb",
+			   0, 0, 0, 0), 0);
+	test_int_eq(close((int)b), 0);
 	test_int_eq(close(d), 0);
 	test_int_eq(close((int)a), 0);
 	th_teardown(&v);
 }
 
-test(hosted_shm_ro_reopen_fallback_when_guest_fd_closed)
+/* Nothing else of ours holds it (closed, or its number reused): it
+ * is still only ours as far as anyone can see, and migrates. */
+static void check_migrates_alone(TestCtx *test_ctx)
+{
+	long b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/fb",
+			O_RDONLY, 0, 0, 0);
+	test_true(b >= 0);
+	test_int_eq(fcntl((int)b, F_GETFL) & O_ACCMODE, O_RDONLY);
+	test_false(is_memfd((int)b));
+	test_int_eq(close((int)b), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/fb",
+			   0, 0, 0, 0), 0);
+}
+
+test(hosted_shm_ro_reopen_migrates_when_guest_fd_closed)
 {
 	th_view v;
 	th_setup(&v, "shm-fb-close");
 	tawcroot_test_raw_hook = deny_memfd_reopen;
 	long a = create_fb(test_ctx);
 	test_int_eq(close((int)a), 0);
-	check_fallback(test_ctx, -1);
+	check_migrates_alone(test_ctx);
 	th_teardown(&v);
 }
 
-test(hosted_shm_ro_reopen_fallback_when_guest_fd_reused)
+test(hosted_shm_ro_reopen_migrates_when_guest_fd_reused)
 {
 	th_view v;
 	th_setup(&v, "shm-fb-reuse");
@@ -198,45 +208,102 @@ test(hosted_shm_ro_reopen_fallback_when_guest_fd_reused)
 	/* Same number, different object. */
 	int o = open("/dev/null", O_RDONLY);
 	test_int_eq(o, (int)a);
-	check_fallback(test_ctx, -1);
+	check_migrates_alone(test_ctx);
 	test_int_eq(close(o), 0);
 	th_teardown(&v);
 }
 
-test(hosted_shm_migrated_segment_survives_reregister)
+/* A /proc/self/fd reopen of a /dev/shm segment's fd is the broker's
+ * business: migrating it locally would leave the broker serving the
+ * memfd. It gets the kernel's EACCES instead. */
+test(hosted_shm_proc_fd_reopen_of_segment_not_migrated)
 {
 	th_view v;
-	th_setup(&v, "shm-ferry");
+	th_setup(&v, "shm-procseg");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 	tawcroot_test_raw_hook = deny_memfd_reopen;
-	long a = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/fe",
+	long a = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/ps",
 			O_RDWR | O_CREAT | O_EXCL, 0600, 0, 0);
 	test_true(a >= 0);
+	test_true(is_memfd((int)a));
+	char p[64];
+	snprintf(p, sizeof p, "/proc/self/fd/%ld", a);
+	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, p, O_RDONLY, 0, 0, 0),
+		    TAWC_EACCES);
+	test_true(is_memfd((int)a));
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/ps",
+			   0, 0, 0, 0), 0);
+	test_int_eq(close((int)a), 0);
+	th_teardown(&v);
+}
+
+/* Names are the broker's: link, rename and unlink act on them, and a
+ * segment outlives its name while an fd holds it. */
+test(hosted_shm_names_link_rename_unlink)
+{
+	th_view v;
+	th_setup(&v, "shm-names");
+	long a = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/n1",
+			O_RDWR | O_CREAT | O_EXCL, 0640, 0, 0);
+	test_true(a >= 0);
 	test_int_eq(write((int)a, "abc", 3), 3);
-	long b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/fe",
-			O_RDONLY, 0, 0, 0);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/dev/shm/n1", &st,
+			   0, 0, 0), 0);
+	test_int_eq(st.st_size, 3);
+	test_int_eq(st.st_mode & 07777, 0640);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/dev/shm/n1",
+			   AT_FDCWD, "/dev/shm/n2", 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/dev/shm/n1",
+			   AT_FDCWD, "/dev/shm/n2", 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/dev/shm/n1",
+			   AT_FDCWD, "/tmp/x", 0, 0), TAWC_EXDEV);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/dev/shm/n1",
+			   AT_FDCWD, "/dev/shm/n1", 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/dev/shm/n1",
+			   AT_FDCWD, "/dev/shm/n2", 0x8000, 0), TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/dev/shm/n1", &st,
+			   0, 0, 0), 0);
+	test_int_eq(st.st_nlink, 2);
+	/* Two names of one segment: rename is a no-op, both stay. */
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/dev/shm/n1",
+			   AT_FDCWD, "/dev/shm/n2", 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_faccessat, AT_FDCWD, "/dev/shm/n1",
+			   F_OK, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/dev/shm/n2",
+			   AT_FDCWD, "/dev/shm/n3", 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/dev/shm/n3",
+			   AT_FDCWD, "/dev/shm/n1", RENAME_NOREPLACE, 0),
+		    TAWC_EEXIST);
+	/* EXCHANGE swaps the names: n4 (empty) and n3 trade places. */
+	long x = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/n4",
+			O_RDWR | O_CREAT | O_EXCL, 0600, 0, 0);
+	test_true(x >= 0);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/dev/shm/n3",
+			   AT_FDCWD, "/dev/shm/n4", RENAME_EXCHANGE, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/dev/shm/n4", &st,
+			   0, 0, 0), 0);
+	test_int_eq(st.st_size, 3);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/dev/shm/n3",
+			   AT_FDCWD, "/dev/shm/n4", RENAME_EXCHANGE, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/n4",
+			   0, 0, 0, 0), 0);
+	test_int_eq(close((int)x), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/n1",
+			   0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_faccessat, AT_FDCWD, "/dev/shm/n1",
+			   F_OK, 0, 0, 0), TAWC_ENOENT);
+	long b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/n3", O_RDWR,
+			0, 0, 0);
 	test_true(b >= 0);
-	test_int_eq(close((int)b), 0);
-
-	/* What --exec-child does with the exec_state ferry. */
-	int in = internal_fd("fe");
-	test_true(in >= 0);
-	tawcroot_shm_reset();
-	test_int_eq(tawcroot_shm_register("fe", in), 0);
-
-	b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/fe", O_RDONLY,
-		   0, 0, 0);
-	test_true(b >= 0);
-	test_int_eq(fcntl((int)b, F_GETFL) & O_ACCMODE, O_RDONLY);
 	char buf[4] = { 0 };
 	test_int_eq(pread((int)b, buf, 3, 0), 3);
 	test_str_eq(buf, "abc");
-	struct stat st;
-	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/dev/shm/fe", &st,
-			   0, 0, 0), 0);
-	test_int_eq(st.st_size, 3);
-
-	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/fe",
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/n3",
 			   0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/n3",
+			   0, 0, 0, 0), TAWC_ENOENT);
+	test_int_eq(pread((int)a, buf, 3, 0), 3);
 	test_int_eq(close((int)a), 0);
 	test_int_eq(close((int)b), 0);
 	th_teardown(&v);
@@ -342,21 +409,46 @@ test(hosted_proc_fd_ro_reopen_migrates_under_readonly_root)
 	th_teardown(&v);
 }
 
-/* No reserved-fd slot for the segment's internal fd: shm_open fails
- * instead of handing out a segment the guest could close under us. */
-test(hosted_shm_open_fails_when_reserved_table_full)
+/* A write to the segment while it is copied to the file (here: during
+ * the copy's first pwrite) must not be lost: the migration notices the
+ * change and leaves the segment as it was. */
+static int g_seg_fd = -1, g_wrote;
+static bool write_during_copy(long nr, const long args[6], long *ret)
+{
+	if (deny_memfd_reopen(nr, args, ret)) return true;
+	if (nr == TAWC_SYS_pwrite64 && !g_wrote && g_seg_fd >= 0) {
+		g_wrote = 1;
+		/* A sleep so the write's mtime differs from the copy's. */
+		usleep(20000);
+		(void)!pwrite(g_seg_fd, "b", 1, 1);
+	}
+	return false;
+}
+
+test(hosted_shm_ro_reopen_aborts_if_written_during_copy)
 {
 	th_view v;
-	th_setup(&v, "shm-full");
-	int fake[TAWCROOT_MAX_RESERVED_FDS];
-	int n = 0;
-	while (n < TAWCROOT_MAX_RESERVED_FDS &&
-	       tawcroot_fd_record_reserved(900000 + n) == 0)
-		fake[n] = 900000 + n, n++;
-	test_true(n > 0);
-	long fd = tawcroot_shm_open("full-seg", O_RDWR | O_CREAT, 0600);
-	for (int i = 0; i < n; i++) tawcroot_fd_forget_reserved(fake[i]);
-	test_int_eq(fd, TAWC_ENOSPC);
-	test_int_eq(internal_fd("full-seg"), -1);
+	th_setup(&v, "shm-race");
+	long a = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/rc",
+			O_RDWR | O_CREAT | O_EXCL, 0600, 0, 0);
+	test_true(a >= 0);
+	test_int_eq(write((int)a, "a", 1), 1);
+	g_seg_fd = (int)a;
+	g_wrote = 0;
+	tawcroot_test_raw_hook = write_during_copy;
+	long b = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev/shm/rc", O_RDONLY,
+			0, 0, 0);
+	tawcroot_test_raw_hook = deny_memfd_reopen;
+	test_true(b >= 0);
+	test_int_eq(g_wrote, 1);
+	test_true(is_memfd((int)a));
+	char buf[2] = { 0 };
+	test_int_eq(pread((int)b, buf, 2, 0), 2);
+	test_true(buf[0] == 'a' && buf[1] == 'b');
+	g_seg_fd = -1;
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/rc",
+			   0, 0, 0, 0), 0);
+	test_int_eq(close((int)a), 0);
+	test_int_eq(close((int)b), 0);
 	th_teardown(&v);
 }

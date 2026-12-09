@@ -128,6 +128,7 @@ TESTS_CFLAGS := -std=c23 -O2 -fno-strict-aliasing -D_GNU_SOURCE \
     -DTAWCROOT_PROD_BIN=\"$(RUN_DIR)/tawcroot\" \
     -DTAWCROOT_ANDROID_FILTER_WRAP=\"$(RUN_DIR)/programs/wrap\" \
     -DTAWCROOT_TEST_TMPDIR=\"$(TEST_TMPDIR)\" \
+    -DTAWCROOT_SRC_DIR=\"$(T)/src\" \
     $(FIX_DEFINES)
 TESTS_LDFLAGS := $(TESTS_SAN) -lm -pthread
 
