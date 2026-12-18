@@ -884,9 +884,10 @@ static long handle_getpeername(const tawcroot_syscall_args *args,
 				    args->b, args->c);
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 /* Legacy `accept` is RET_TRAP'd by Android's untrusted_app filter (it
- * allows only `accept4`), and glibc still issues it for code that
+ * allows only `accept4`) on x86_64 AND aarch64 (arm64) Android kernels;
+ * glibc still issues it for code that
  * predates SOCK_CLOEXEC; gpg-agent busy-loops on ENOSYS. Hand it off
  * as accept4(fd, addr, addrlen, 0), so the wait runs in guest context
  * and answers signals like accept4, which is not trapped at all.
@@ -1017,7 +1018,7 @@ void tawcroot_socket_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_socket,      handle_socket);
 	tawcroot_dispatch_install(TAWC_SYS_bind,        handle_bind);
 	tawcroot_dispatch_install(TAWC_SYS_connect,     handle_connect);
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 	tawcroot_dispatch_install(TAWC_SYS_accept,      handle_accept);
 #endif
 	tawcroot_handoff_register_post(TAWC_HANDOFF_POST_SOCK, sock_post);

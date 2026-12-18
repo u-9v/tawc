@@ -100,7 +100,7 @@ internal sealed class DebianSid(
 
     companion object {
         private const val SUITE = "sid"
-        private const val REPO_URL = "http://deb.debian.org/debian"
+        private const val REPO_URL = "http://mirrors.ustc.edu.cn/debian"
         private const val DEBIAN_ARCHIVE_KEYRING = "/usr/share/keyrings/debian-archive-keyring.pgp"
     }
 }
