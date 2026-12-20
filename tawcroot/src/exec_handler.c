@@ -432,11 +432,13 @@ static long prepare(struct exec_scratch *s, const char *path,
 {
 	/* execve("/proc/self/exe") names libtawcroot.so to the kernel;
 	 * re-exec the guest binary instead, as readlinkat reports it.
-	 * busybox's standalone shell runs most applets this way. Not
-	 * left to translation: the child derives its exe from this path
-	 * (issues/tawcroot-exec-via-proc-self-exe-symlink.md). */
-	if (tawcroot_guest_exe_path_len > 0 && tawcroot_is_proc_self_exe(path))
-		path = tawcroot_guest_exe_path;
+	 * busybox's standalone shell runs most applets this way.
+	 * Translation does it for other spellings; this one must work in a
+	 * view without /proc too. */
+	if (tawc_starts_with(path, "/proc/") &&
+	    tawcroot_proc_link_classify(path + 6) == TAWCROOT_PROC_LINK_EXE_SELF &&
+	    tawcroot_view_guest_exe(s->path, sizeof s->path))
+		path = s->path;
 
 	/* (1) Like the kernel, lookup and permission errors win over
 	 * E2BIG. */
@@ -757,13 +759,7 @@ static long exec_path(struct exec_scratch *s, int dirfd,
 		return 0;
 	}
 	if (rn < 0) return rn;
-	size_t len = (size_t)rn;
-	long ar = 0;
-	if (len == 0) return TAWC_EINVAL;
-	if (s->resolved[len - 1] != '/')
-		ar = tawc_str_append(s->resolved, sizeof s->resolved, &len, "/");
-	if (!ar) ar = tawc_str_append(s->resolved, sizeof s->resolved, &len,
-	                              s->path);
+	long ar = tawcroot_path_join(s->resolved, sizeof s->resolved, s->path);
 	if (ar < 0) return ar;
 	*out = s->resolved;
 	return 0;

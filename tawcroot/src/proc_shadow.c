@@ -18,18 +18,7 @@
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
-
-/* Could a /proc-relative leaf name a shadow? First chars of bus/, cwd,
- * self/, stat, sys/, task/, maps, exe, loadavg, uptime, version and
- * <tid>/; everything else skips the dirfd readlink. */
-int tawcroot_could_be_proc_relative(const char *p)
-{
-	char c = p[0];
-	return c == 'b' || c == 'c' || c == 's' || c == 't' || c == 'm' ||
-	       c == 'e' || c == 'l' || c == 'u' || c == 'v' ||
-	       (c >= '0' && c <= '9');
-}
-
+#include "uts.h"
 
 /* 1 iff `n` is our TGID or one of our TIDs (the `Tgid:` line of
  * /proc/<n>/status). Our TGID costs no syscall; not cached otherwise. */
@@ -128,15 +117,6 @@ static const char *strip_pid_prefix_rel(const char *t, long *tid_out)
 	return after_pid;
 }
 
-static const char *strip_proc_pid_prefix(const char *path, long *tid_out)
-{
-	*tid_out = -1;
-	if (path[0] != '/' || path[1] != 'p' || path[2] != 'r' ||
-	    path[3] != 'o' || path[4] != 'c' || path[5] != '/')
-		return 0;
-	return strip_pid_prefix_rel(path + 6, tid_out);
-}
-
 /* Does a strip_pid_prefix_rel tid name our process? */
 static int resolve_mine(long tid)
 {
@@ -201,26 +181,10 @@ size_t tawcroot_proc_magic_link_classify(const char *suf, int follow,
 	return ml;
 }
 
-
-long tawcroot_compose_fd_relative(int dirfd, const char *gpath_str,
-				char *out, size_t cap)
-{
-	if (dirfd < 0 || dirfd == AT_FDCWD) return TAWC_EINVAL;
-	if (gpath_str[0] == '/') return TAWC_EINVAL;
-
-	long n = tawcroot_proc_fd_to_host_path(dirfd, out, cap);
-	if (n < 0) return n;
-	size_t dl = (size_t)n;
-	long e = 0;
-	if (out[dl - 1] != '/') e = tawc_str_append(out, cap, &dl, "/");
-	if (!e) e = tawc_str_append(out, cap, &dl, gpath_str);
-	return e ? e : (long)dl;
-}
-
-int tawcroot_proc_link_classify(const char *path)
+int tawcroot_proc_link_classify(const char *rel)
 {
 	long tid;
-	const char *tail = strip_proc_pid_prefix(path, &tid);
+	const char *tail = rel ? strip_pid_prefix_rel(rel, &tid) : 0;
 	if (!tail) return TAWCROOT_PROC_LINK_NONE;
 	if (tawc_streq(tail, "exe"))
 		return resolve_mine(tid) ? TAWCROOT_PROC_LINK_EXE_SELF
@@ -243,15 +207,10 @@ int tawcroot_proc_link_classify(const char *path)
 	return TAWCROOT_PROC_LINK_NONE;
 }
 
-int tawcroot_is_proc_self_exe(const char *path)
-{
-	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_EXE_SELF;
-}
-
-int tawcroot_proc_self_fd_num(const char *path)
+int tawcroot_proc_self_fd_num(const char *rel)
 {
 	long tid;
-	const char *tail = strip_proc_pid_prefix(path, &tid);
+	const char *tail = rel ? strip_pid_prefix_rel(rel, &tid) : 0;
 	if (!tail || tail[0] != 'f' || tail[1] != 'd' || tail[2] != '/')
 		return -1;
 	const char *p = tail + 3;
@@ -265,11 +224,9 @@ int tawcroot_proc_self_fd_num(const char *path)
 	return (int)n;
 }
 
-/* Classify a folded "proc/..." path (no leading '/'). */
-static int shadow_classify_rel(const char *p)
+int tawcroot_proc_shadow_classify(const char *p)
 {
-	if (!tawc_starts_with(p, "proc/")) return TAWCROOT_PROC_SHADOW_NONE;
-	p += 5;
+	if (!p) return TAWCROOT_PROC_SHADOW_NONE;
 	static const struct { const char *name; int kind; } files[] = {
 		{ "sys/kernel/overflowuid", TAWCROOT_PROC_SHADOW_OVERFLOWUID },
 		{ "sys/kernel/overflowgid", TAWCROOT_PROC_SHADOW_OVERFLOWGID },
@@ -291,6 +248,7 @@ static int shadow_classify_rel(const char *p)
 		{ "sys/kernel/shmmax",      TAWCROOT_PROC_SHADOW_SHMMAX },
 		{ "sys/kernel/shmall",      TAWCROOT_PROC_SHADOW_SHMALL },
 		{ "sys/kernel/shmmni",      TAWCROOT_PROC_SHADOW_SHMMNI },
+		{ "sys/kernel/hostname",    TAWCROOT_PROC_SHADOW_HOSTNAME },
 	};
 	for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
 		if (tawc_streq(p, files[i].name)) return files[i].kind;
@@ -300,29 +258,6 @@ static int shadow_classify_rel(const char *p)
 	if (tail && tawc_streq(tail, "maps") && resolve_mine(tid))
 		return TAWCROOT_PROC_SHADOW_MAPS;
 	return TAWCROOT_PROC_SHADOW_NONE;
-}
-
-/* The one classifier behind all four surfaces. `//`, `.` and `..`
- * spellings are folded lexically, as the translator would, so
- * /proc/./stat can't reach the denied inode; a trailing '/' or '/.'
- * asks for a directory and never matches a shadowed file. */
-int tawcroot_proc_shadow_classify(const char *path)
-{
-	if (!tawc_starts_with(path, "/proc/"))
-		return TAWCROOT_PROC_SHADOW_NONE;
-	int fold = 0;
-	size_t n = 0;
-	for (; path[n]; n++)
-		if (path[n] == '/' && (path[n + 1] == '/' || path[n + 1] == '.'))
-			fold = 1;
-	if (!fold) return shadow_classify_rel(path + 1);
-	if (path[n - 1] == '/' || (path[n - 1] == '.' && path[n - 2] == '/'))
-		return TAWCROOT_PROC_SHADOW_NONE;
-	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	if (tawcroot_path_fold_absolute(path, scratch->buf[0],
-					TAWCROOT_PATH_SCRATCH_SIZE) < 0)
-		return TAWCROOT_PROC_SHADOW_NONE;
-	return shadow_classify_rel(scratch->buf[0]);
 }
 
 /* Find the start of the path field in a maps line.
@@ -790,6 +725,17 @@ static long open_ipc_limit_shadow(int kind)
 	return memfd_from_bytes("tawcroot-ipc-limit", buf, pos);
 }
 
+/* /proc/sys/kernel/hostname: what uname(2) reports. */
+static long open_hostname_shadow(void)
+{
+	char buf[TAWC_UTS_FIELD + 1];
+	long e = tawcroot_hostname_get(buf);
+	if (e) return e;
+	size_t n = strlen(buf);
+	buf[n++] = '\n';
+	return memfd_from_bytes("tawcroot-hostname", buf, n);
+}
+
 long tawcroot_proc_shadow_open(int kind)
 {
 	switch (kind) {
@@ -821,6 +767,8 @@ long tawcroot_proc_shadow_open(int kind)
 		return open_proc_uptime_shadow();
 	case TAWCROOT_PROC_SHADOW_LOADAVG:
 		return open_proc_loadavg_shadow();
+	case TAWCROOT_PROC_SHADOW_HOSTNAME:
+		return open_hostname_shadow();
 	default:
 		return TAWC_EINVAL;
 	}

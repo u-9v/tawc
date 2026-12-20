@@ -59,10 +59,9 @@ reserved (`include/fdtab.h`) so the guest can't close or reuse them.
   `fstatat(fd, "", AT_EMPTY_PATH)` with a non-NULL `""` stats the fd,
   not the cwd).
 
-**The walk** (`tawcroot_path_walk`): lexical fold (`.` dropped, `..`
-clamped at the root, slash runs collapsed) → bind routing → rootfs
-symlink walk → final bind routing → the read-only check (§"Read-only
-binds").
+**The walk** (`tawcroot_path_walk`): normalize (`.`, slash runs and
+leading `..` dropped) → rootfs symlink walk, with bind routing up front
+and after every rewrite → the read-only check (§"Read-only binds").
 
 - **Binds route first** by longest dst at a component boundary
   (`system` never takes `system_ext`). A path routed into a bind is
@@ -73,7 +72,7 @@ binds").
   chroots and the kernel would resolve `/etc/x → /etc/passwd` against
   the host root. `tawcroot_path_resolve_symlinks` readlinks each prefix
   left to right, splices targets (absolute ones rooted at the guest
-  `/`), re-folds, and resumes after the longest already-walked prefix,
+  `/`), and resumes after the already-walked prefix,
   so a leaf chain `libfoo.so → libfoo.so.1 → ...` re-probes only the new
   leaf. Bounded at 40 links (`-ELOOP`). It stops with success at a bind
   dst (the rootfs's entries under a mount point are shadowed), at a
@@ -81,6 +80,19 @@ binds").
   emulated-hardlink token, which rebases the route on the link store
   (link-emulation.md). `-EACCES` truncates the suffix to the denied
   prefix for the DAC rescue.
+- **`..` pops what the path before it resolves to**, as in the kernel:
+  gcc finds libstdc++ through `lib/gcc/<t>/<v>/../../../../include` with
+  `lib → usr/lib`. It stays in the path until the walk gets there, and
+  then removes a walked, symlink-free component, clamped at the root. A
+  readlink of `<dir>/.` first checks that `dir` is a searchable
+  directory (so `missing/../x` is `-ENOENT`); a run of `..` needs one
+  check. `..` out of a bind's root goes to the parent of its dst.
+  Inside a bind only the kernel can follow what precedes `..`, so
+  `rewrite_bind_dotdot` opens it `O_PATH`, names it in the view through
+  `/proc`, pops, and walks again. Containment: a final suffix never
+  holds a `..`. Leading `..` relative to the cwd or a dirfd pop its
+  canonical path directly (`tawcroot_path_join`), so they also work from
+  a deleted cwd or dirfd.
 - **No `openat2(RESOLVE_IN_ROOT)` shortcut.** Re-rooting at `base_fd`
   breaks cross-bind absolute symlinks (a bind's `/apex/...` target got
   re-rooted at the bind src, breaking libhybris's bionic load), so the
@@ -101,11 +113,20 @@ the host syscall and its flags.
 Two-path calls (linkat, renameat2) translate each operand with its own
 mode. **Trailing slash:** the kernel treats a trailing `/` or `/.` as
 "follow the leaf, require a directory", even under NOFOLLOW, while the
-PARENT modes keep the leaf verbatim. The fold erases those bytes, so
-the walk detects them on the raw string, upgrades NOFOLLOW to FOLLOW,
-and re-appends one `/` so the kernel applies the directory rule with
-its own errnos. A trailing `..` folds away, like every `..` (status.md
-§"Accepted syscall-fidelity divergences").
+PARENT modes keep the leaf verbatim. Normalizing erases those bytes, so
+the walk detects them on the raw string (and on a followed leaf's
+target), upgrades NOFOLLOW to FOLLOW, and re-appends one `/` so the
+kernel applies the directory rule with its own errnos. A trailing `..`
+needs no marker: it always resolves to a directory. In the PARENT modes
+a last `.` or `..` comes out as `<dir>/.`, so the kernel refuses to
+create, move or remove it (dropping it would act on the directory
+itself: `mkdir new/.`, `mv a/.. x`).
+
+**Emulated files are recognised after translation.** `/proc` shadows,
+the `/proc/<pid>/{exe,cwd,fd/<n>}` readlink fixups and `/dev/shm` names
+are matched on the translated route (`tawcroot_view_below`), never on
+the text the guest passed, so links (`/run/shm`), `..`, a relative path
+and a dirfd all reach them.
 
 **The root itself.** An empty suffix means `base_fd` itself (guest `/`
 or a bind dst). Handlers issue `"."` (`tawcroot_fs_arg`), so the kernel
@@ -145,22 +166,38 @@ we do the same only on the error path (`src/rescue.c`):
   other trap pays nothing.
 - **Rounds:** widen, re-run, repeat while a round widens something new
   (at most 4); each unsearchable directory on the way costs a round.
-- **What gets widened:** each route's base fd (`fchmodat(fd, ".")`; base
-  fds are O_PATH) and each prefix, only if app-owned. Directories get
-  `u+rwx`; the leaf gets `u+rw` only when it is a regular file and the
+- **What gets widened:** each route's base fd (through its
+  `/proc/self/fd` link: base fds are O_PATH, and `"."` needs the search
+  bit that may be missing) and each prefix, only if app-owned.
+  `fchdir` notes its fd as a route. Directories get `u+rwx`; the leaf
+  gets `u+rw` only when the
   syscall touches the leaf's own permissions (`rescue_needs_leaf`: open,
   truncate, access, chdir, chroot, exec, utimensat, inotify_add_watch,
-  path xattrs). Nothing that isn't a directory or regular file is ever
-  touched (`fchmodat` has no NOFOLLOW, and emulated hardlink names are
-  symlinks). Never `+x` on a file: root can't exec a file with no x bit
-  either.
+  path xattrs). A rename widens its operands when they are directories:
+  one that changes parents needs write on itself, for its `..`. Nothing
+  else, symlinks above all, is ever touched (`fchmodat` has no
+  NOFOLLOW, and emulated hardlink names are symlinks). Never `+x` on a
+  file: root can't exec a file with no x bit either.
 - **Retry if any component was app-owned**, not only if something was
   widened (a concurrent rescuer may have widened it already). A denial
   we can't own (SELinux, a bind into `/dev` or `/sdcard`) keeps the
   original EACCES with no re-run.
 - **Restore** deepest first, whatever the result, so the guest keeps
   seeing the mode it set (`pacman -Qkk`, sudoers 0440, ssh StrictModes).
-  A crash in between leaves the wider mode; harmless.
+  A crash in between leaves the wider mode; harmless. Restore goes by
+  path, except in a rename, which can move a widened directory or (in a
+  bind) a link another's path runs through: there each inode is opened
+  `O_PATH|O_NOFOLLOW` first, and checked, widened and restored through
+  `/proc/self/fd/<n>`, so a name swapped mid-call can't redirect the
+  chmod. With no fd free, an operand isn't widened and the rest go by
+  path. Other calls don't hold fds, since an `open` in the re-run must
+  still return the lowest free number.
+- **The guest sees its own modes.** The stat family reports the saved
+  mode of a widened inode, and a guest chmod puts all borrowed modes
+  back before it applies, or the restore would undo it or find its way
+  down cut off (`tawcroot_rescue_guest_mode`, `tawcroot_rescue_chmod`).
+  `fchmodat` swallows an EACCES only for an inode it can look up; a
+  denied lookup goes to the rescue.
 - **Gated on virtual euid 0**, read only on the EACCES path.
 - **exec** never returns to the wrapper, so `exec_handler.c` calls
   `tawcroot_rescue_restore()` before its commit `execveat`. In the
@@ -177,15 +214,16 @@ Caps, all degrading to "no rescue" rather than a wrong answer: 16
 threads rescuing at once, two routes per run, 1024 bytes per route, 40
 widened inodes per call.
 
-Known limits: renaming a `u-w` directory across parents still fails
-(rename doesn't widen leaves); two processes rescuing the same
-directory can race into a spurious EACCES, and a restore can clobber a
-concurrent guest chmod of that inode (proot has the same races); root's
-exec of a file whose only x bits are group/other stays EACCES; a fork
-from a multi-threaded guest mid-rescue copies the sibling's claimed slot
-(bounded, reclaimed on tid reuse). Rejected alternative: clamping modes
-at chmod/mkdir time — it changes what the guest sees and doesn't fix
-modes already on disk.
+Known limits: two processes rescuing the same directory can race into a
+spurious EACCES, and a restore can clobber a concurrent guest chmod of
+that inode (proot has the same races); root's exec of a file whose only
+x bits are group/other stays EACCES; a fork from a multi-threaded guest
+mid-rescue copies the sibling's claimed slot (bounded, reclaimed on tid
+reuse) and a rename's fds (until exec); a guest thread closing fd
+numbers it doesn't own mid-rename can misdirect the restore. Rejected
+alternative: clamping
+modes at chmod/mkdir time — it changes what the guest sees and doesn't
+fix modes already on disk.
 
 ### Which syscalls need trapping
 

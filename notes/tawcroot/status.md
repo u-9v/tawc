@@ -11,10 +11,6 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   of a name, read-only opens of shared segments on Android) are listed
   in [bootstrap-and-modules.md](bootstrap-and-modules.md) §"`/dev/shm`
   emulation".
-- **cwd-relative `/proc` spellings miss the shadows.** The classifier
-  matches absolute guest paths (after a lexical fold) and dirfd-relative
-  ones it can compose, so `cd /proc; cat version` still reaches the
-  denied inode (`proc_shadow.c`, `syscalls_fs.c`).
 - **Reserved-fd table slots are finite.** The 96-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
   parents, the IPC broker connection and its wake fds. A `chroot(2)` gives its old root's
@@ -112,6 +108,11 @@ one.
   `sockaddr_nl` and reports one from `getsockname()`. Consumers see zero
   devices and no hotplug events — truthful for an app uid. Covered by
   `test_prodenv_uevent_socket_stub` and a hosted test.
+- **The hostname is `/etc/hostname`** (uts.c). Android's kernel name is
+  always `localhost`, so `uname(2)` and `/proc/sys/kernel/hostname`
+  substitute the file's, read on every call (edits apply at once; a
+  guest chroot sees its own). Missing or invalid: the kernel's name.
+  `sethostname` stays denied; edit the file.
 - **NETLINK_ROUTE is emulated where Android denies it** (rtnl_emu.c).
   Apps get EACCES for rtnetlink `bind()` and `RTM_GETLINK`, which broke
   `getifaddrs()`/`if_nameindex()`, Go's `net.Interfaces`, Chromium and
@@ -177,14 +178,13 @@ one.
   3–5 of the 128 slots while acquiring more, and acquire spins on
   exhaustion. Theoretical at realistic thread counts; build with
   `-DTAWCROOT_SCRATCH_DEBUG_SPIN_TRAP=<n>` to trap the spin.
-- **`..` after a symlink component resolves lexically.** The fold
-  collapses `..` before the walk can see that the preceding component is
-  a symlink, so `/a/sym/../x` (sym → /b/c) hits `/a/x` where the kernel
-  hits `/b/x`. Structural: post-fold suffixes contain no `..`, which is
-  what makes escape containment auditable. Kernel-faithful `..` would
-  need the walk to handle it with containment re-checked per step.
-- **Deep paths cap at 256 components** (`-ENAMETOOLONG` from the fold);
-  the kernel accepts ~2040 in 4096 bytes.
+- **After a chroot that leaves the program outside the new root**,
+  `/proc/self/exe` still reads as its old path (like the kernel's), but
+  opening or exec'ing the link looks that path up in the new root, where
+  the kernel would reach the old file.
+- **`..` after a link that leaves the view is `-ENOENT`.** Links inside
+  a bind name host paths; when one leads outside the view, its parent
+  has no guest name (path-translation.md §"The walk").
 - **`/proc` magic links are contained.** Resolving *through* `root`,
   `cwd`, or another process's `fd`/`map_files` to a target outside the
   view is `-ENOENT` where the kernel would hand over the host inode, and
@@ -243,7 +243,7 @@ profiled win.
   LibreOffice's `oosplash` only stats `/proc/version`). Shadowed today:
   `<pid>/maps`, `sys/kernel/overflow{uid,gid}`, `bus/pci/devices`,
   `stat` (synthesized btime and idle-only cpu line; procps needs
-  btime), `version`, `uptime`, `loadavg`. Denied and unshadowed, no one
+  btime), `version`, `uptime`, `loadavg`, `sys/kernel/hostname`. Denied and unshadowed, no one
   has asked: `cmdline`, `filesystems`, `sys/kernel/osrelease`,
   `kallsyms`, `modules`, `vmstat`.
 - **Path-component negative cache** (perf; profile first): remember

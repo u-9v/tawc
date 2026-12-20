@@ -25,6 +25,7 @@
 #include "fdtab.h"
 #include "path.h"
 #include "proc_shadow.h"
+#include "syscalls_fs_internal.h"
 #include "sysnr.h"
 
 /* --- /proc shadows through the openat handler --------------------------- */
@@ -111,8 +112,9 @@ test(hosted_proc_overflowuid_shadow_content)
 	test_str_eq(buf, "65534\n");
 	test_int_eq(close((int)gfd), 0);
 
-	/* fd-relative off a raw /proc dirfd reaches the shadow too; O_PATH
+	/* fd-relative off a /proc dirfd reaches the shadow too; O_PATH
 	 * never does. */
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 	int pfd = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
 	test_true(pfd >= 0);
 	for (int opath = 0; opath < 2; opath++) {
@@ -154,33 +156,90 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 	{ "/proc/sys/kernel/shmmax",         TAWCROOT_PROC_SHADOW_SHMMAX },
 	{ "/proc/sys/kernel/shmall",         TAWCROOT_PROC_SHADOW_SHMALL },
 	{ "/proc/sys/kernel/shmmni",         TAWCROOT_PROC_SHADOW_SHMMNI },
+	{ "/proc/sys/kernel/hostname",       TAWCROOT_PROC_SHADOW_HOSTNAME },
 };
 #define N_SHADOW_PATHS ((int)(sizeof shadow_paths / sizeof shadow_paths[0]))
 
-/* Un-canonical spellings fold like the translator folds them; trailing
- * directory markers and other files never match. */
-test(proc_shadow_classify_spellings)
+test(proc_shadow_classify_table)
 {
-	static const struct { const char *path; int kind; } T[] = {
-		{ "/proc/./stat",                TAWCROOT_PROC_SHADOW_STAT },
-		{ "/proc//self/maps",            TAWCROOT_PROC_SHADOW_MAPS },
-		{ "/proc/self/../self/maps",     TAWCROOT_PROC_SHADOW_MAPS },
-		{ "/proc/thread-self/maps",      TAWCROOT_PROC_SHADOW_MAPS },
-		{ "/proc/sys/kernel/./overflowuid", TAWCROOT_PROC_SHADOW_OVERFLOWUID },
-		{ "/proc/../proc/version",       TAWCROOT_PROC_SHADOW_VERSION },
-		{ "/proc/stat/",                 TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/./stat/",               TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/stat/.",                TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/../etc/stat",           TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/1/maps",                TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/self/status",           TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/bus/pci",               TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/bus/pci/devices-evil",  TAWCROOT_PROC_SHADOW_NONE },
-		{ "/proc/sys/kernel/overflowuid-evil", TAWCROOT_PROC_SHADOW_NONE },
-		{ "/procx/stat",                 TAWCROOT_PROC_SHADOW_NONE },
+	static const struct { const char *rel; int kind; } T[] = {
+		{ "stat",                TAWCROOT_PROC_SHADOW_STAT },
+		{ "self/maps",           TAWCROOT_PROC_SHADOW_MAPS },
+		{ "thread-self/maps",    TAWCROOT_PROC_SHADOW_MAPS },
+		{ "stat/",               TAWCROOT_PROC_SHADOW_NONE },
+		{ "1/maps",              TAWCROOT_PROC_SHADOW_NONE },
+		{ "self/status",         TAWCROOT_PROC_SHADOW_NONE },
+		{ "bus/pci",             TAWCROOT_PROC_SHADOW_NONE },
+		{ "bus/pci/devices-evil", TAWCROOT_PROC_SHADOW_NONE },
+		{ "sys/kernel/overflowuid-evil", TAWCROOT_PROC_SHADOW_NONE },
+		{ "",                    TAWCROOT_PROC_SHADOW_NONE },
+		{ NULL,                  TAWCROOT_PROC_SHADOW_NONE },
 	};
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
-		test_int_eq(tawcroot_proc_shadow_classify(T[i].path), T[i].kind);
+		test_int_eq(tawcroot_proc_shadow_classify(T[i].rel), T[i].kind);
+}
+
+/* Every way to name a shadowed file reaches the shadow (our version
+ * string has no "(gcc"-style build host), and nothing else does: the
+ * kind follows what the path resolves to, not how it reads. */
+static int shadow_kind_at(TestCtx *test_ctx, int dirfd, const char *path)
+{
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	struct fs_path t;
+	test_int_eq(tawcroot_fs_translate_at(scratch, 0, dirfd, path,
+					     TAWCROOT_PATH_FOLLOW,
+					     TAWCROOT_PATH_INTENT_READ, &t), 0);
+	return tawcroot_fs_proc_shadow(&t);
+}
+
+test(hosted_proc_shadow_every_spelling)
+{
+	th_view v;
+	th_setup(&v, "proc-spell");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/proc/version", AT_FDCWD,
+			   "/etc/ver", 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "../proc", AT_FDCWD,
+			   "/etc/p", 0, 0, 0), 0);
+	long pfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/proc",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(pfd >= 0);
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/proc/sys", 0, 0, 0, 0, 0), 0);
+
+	const struct { int dirfd; const char *path; int kind; } T[] = {
+		{ AT_FDCWD, "/proc/./stat",            TAWCROOT_PROC_SHADOW_STAT },
+		{ AT_FDCWD, "/proc//self/maps",        TAWCROOT_PROC_SHADOW_MAPS },
+		{ AT_FDCWD, "/proc/self/../self/maps", TAWCROOT_PROC_SHADOW_MAPS },
+		{ AT_FDCWD, "/proc/../proc/version",   TAWCROOT_PROC_SHADOW_VERSION },
+		{ AT_FDCWD, "//proc/version",          TAWCROOT_PROC_SHADOW_VERSION },
+		{ AT_FDCWD, "../version",              TAWCROOT_PROC_SHADOW_VERSION },
+		{ AT_FDCWD, "kernel/overflowuid",      TAWCROOT_PROC_SHADOW_OVERFLOWUID },
+		{ AT_FDCWD, "/etc/ver",                TAWCROOT_PROC_SHADOW_VERSION },
+		{ AT_FDCWD, "/etc/p/stat",             TAWCROOT_PROC_SHADOW_STAT },
+		{ AT_FDCWD, "/proc/self/root/proc/stat", TAWCROOT_PROC_SHADOW_STAT },
+		{ AT_FDCWD, "/proc/self/cwd/../stat",  TAWCROOT_PROC_SHADOW_STAT },
+		{ (int)pfd, "version",                 TAWCROOT_PROC_SHADOW_VERSION },
+		{ (int)pfd, "./self/maps",             TAWCROOT_PROC_SHADOW_MAPS },
+		{ AT_FDCWD, "/proc/stat/",             TAWCROOT_PROC_SHADOW_NONE },
+		{ AT_FDCWD, "/proc/stat/.",            TAWCROOT_PROC_SHADOW_NONE },
+		{ AT_FDCWD, "/proc/../etc/stat",       TAWCROOT_PROC_SHADOW_NONE },
+		{ AT_FDCWD, "version",                 TAWCROOT_PROC_SHADOW_NONE },
+		{ AT_FDCWD, "/proc/self/cwd/../maps",  TAWCROOT_PROC_SHADOW_NONE },
+		{ AT_FDCWD, "/procx/stat",             TAWCROOT_PROC_SHADOW_NONE },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		int k = shadow_kind_at(test_ctx, T[i].dirfd, T[i].path);
+		if (k != T[i].kind) printf("    row %zu: %s\n", i, T[i].path);
+		test_int_eq(k, T[i].kind);
+	}
+	/* readlink classifies the same way. */
+	char buf[256] = {0};
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "../self/cwd", buf,
+			   sizeof buf - 1, 0, 0), (long)strlen("/proc/sys"));
+	test_str_eq(buf, "/proc/sys");
+	test_int_eq(close((int)pfd), 0);
+	test_int_eq(chdir("/"), 0);
+	th_teardown(&v);
 }
 
 test(hosted_proc_shadow_metadata_synthesized)
@@ -190,7 +249,7 @@ test(hosted_proc_shadow_metadata_synthesized)
 
 	for (int i = 0; i < N_SHADOW_PATHS; i++) {
 		const char *path = shadow_paths[i].path;
-		test_int_eq(tawcroot_proc_shadow_classify(path),
+		test_int_eq(tawcroot_proc_shadow_classify(path + 6),
 			    shadow_paths[i].kind);
 
 		struct stat st;
@@ -398,42 +457,39 @@ test(hosted_proc_bus_pci_devices_shadow_empty)
 test(proc_link_classify_table)
 {
 	char own_exe[64], own_task_exe[64], own_cwd[64], own_fd[64];
-	snprintf(own_exe, sizeof own_exe, "/proc/%d/exe", getpid());
-	snprintf(own_task_exe, sizeof own_task_exe, "/proc/self/task/%d/exe",
+	snprintf(own_exe, sizeof own_exe, "%d/exe", getpid());
+	snprintf(own_task_exe, sizeof own_task_exe, "self/task/%d/exe",
 		 getpid());
-	snprintf(own_cwd, sizeof own_cwd, "/proc/%d/cwd", getpid());
-	snprintf(own_fd, sizeof own_fd, "/proc/%d/fd/0", getpid());
+	snprintf(own_cwd, sizeof own_cwd, "%d/cwd", getpid());
+	snprintf(own_fd, sizeof own_fd, "%d/fd/0", getpid());
 	const struct { const char *path; int want; } T[] = {
-		{ "/proc/self/exe",        TAWCROOT_PROC_LINK_EXE_SELF },
-		{ "/proc/thread-self/exe", TAWCROOT_PROC_LINK_EXE_SELF },
+		{ "self/exe",        TAWCROOT_PROC_LINK_EXE_SELF },
+		{ "thread-self/exe", TAWCROOT_PROC_LINK_EXE_SELF },
 		{ own_exe,                 TAWCROOT_PROC_LINK_EXE_SELF },
 		{ own_task_exe,            TAWCROOT_PROC_LINK_EXE_SELF },
 		/* Another process's exe must not be substituted. */
-		{ "/proc/1/exe",           TAWCROOT_PROC_LINK_EXE_OTHER },
-		{ "/proc/1/task/1/exe",    TAWCROOT_PROC_LINK_EXE_OTHER },
-		{ "/proc/self/cwd",        TAWCROOT_PROC_LINK_CWD },
+		{ "1/exe",           TAWCROOT_PROC_LINK_EXE_OTHER },
+		{ "1/task/1/exe",    TAWCROOT_PROC_LINK_EXE_OTHER },
+		{ "self/cwd",        TAWCROOT_PROC_LINK_CWD },
 		{ own_cwd,                 TAWCROOT_PROC_LINK_CWD },
-		{ "/proc/1/cwd",           TAWCROOT_PROC_LINK_NONE },
+		{ "1/cwd",           TAWCROOT_PROC_LINK_NONE },
 		/* fd links: any pid. */
-		{ "/proc/self/fd/3",       TAWCROOT_PROC_LINK_FD },
-		{ "/proc/1/fd/44",         TAWCROOT_PROC_LINK_FD },
+		{ "self/fd/3",       TAWCROOT_PROC_LINK_FD },
+		{ "1/fd/44",         TAWCROOT_PROC_LINK_FD },
 		{ own_fd,                  TAWCROOT_PROC_LINK_FD },
-		{ "/proc/self/exec",       TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self",            TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/cwd2",       TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/root",       TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/maps",       TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/fd",         TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/fd/",        TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/fd/3x",      TAWCROOT_PROC_LINK_NONE },
-		{ "/proc/self/fdinfo/3",   TAWCROOT_PROC_LINK_NONE },
-		{ "/etc/exe",              TAWCROOT_PROC_LINK_NONE },
-		{ "/etc/fd/3",             TAWCROOT_PROC_LINK_NONE },
+		{ "self/exec",       TAWCROOT_PROC_LINK_NONE },
+		{ "self",            TAWCROOT_PROC_LINK_NONE },
+		{ "self/cwd2",       TAWCROOT_PROC_LINK_NONE },
+		{ "self/root",       TAWCROOT_PROC_LINK_NONE },
+		{ "self/maps",       TAWCROOT_PROC_LINK_NONE },
+		{ "self/fd",         TAWCROOT_PROC_LINK_NONE },
+		{ "self/fd/",        TAWCROOT_PROC_LINK_NONE },
+		{ "self/fd/3x",      TAWCROOT_PROC_LINK_NONE },
+		{ "self/fdinfo/3",   TAWCROOT_PROC_LINK_NONE },
+		{ NULL,                    TAWCROOT_PROC_LINK_NONE },
 	};
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
 		test_int_eq(tawcroot_proc_link_classify(T[i].path), T[i].want);
-		test_int_eq(tawcroot_is_proc_self_exe(T[i].path),
-			    (T[i].want == TAWCROOT_PROC_LINK_EXE_SELF));
 	}
 }
 
@@ -453,6 +509,7 @@ test(hosted_readlink_proc_self_cwd_returns_guest_path)
 	test_str_eq(buf, "/etc/sub");
 
 	/* Numeric-pid form. */
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 	char own[64];
 	snprintf(own, sizeof own, "/proc/%d/cwd", getpid());
 	memset(buf, 0, sizeof buf);
@@ -1284,6 +1341,75 @@ test(hosted_proc_magic_link_traversal_stays_in_view)
 	th_teardown(&v);
 }
 
+/* `..` right after a magic link climbs from what it names in the view;
+ * after anything without a guest name it fails, never reaching the
+ * host's parent. */
+test(hosted_proc_magic_link_dotdot)
+{
+	th_view v;
+	th_setup(&v, "proc-mldd");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	test_int_eq(tawcroot_path_add_bind("/dev", "/dev", 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/etc", 0, 0, 0, 0, 0), 0);
+	long gfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/sub",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(gfd >= 0);
+	/* Out of view, on any host; its `..` has an etc too. */
+	int hfd = open("/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	test_true(hfd >= 0);
+	int pp[2];
+	test_int_eq(pipe(pp), 0);
+
+	expect_root_dir(test_ctx, &v, "/proc/self/root/..");
+	expect_root_dir(test_ctx, &v, "/proc/self/root/../../.");
+	expect_root_dir(test_ctx, &v, "/proc/self/cwd/..");
+	expect_root_dir(test_ctx, &v, "/proc/self/cwd/sub/../../../");
+	expect_root_dir(test_ctx, &v, "/proc/self/fd/../../..");
+	expect_root_dir(test_ctx, &v, "/proc/self/../../proc/..");
+	expect_root_dir(test_ctx, &v, "/dev/..");
+	char p[128];
+	static const char *const up2[] = {
+		"/proc/self/fd/%ld/../..", "/proc/thread-self/fd/%ld/../..",
+		"/dev/fd/%ld/../..", "/proc/self/fd/../fd/%ld/../..",
+	};
+	for (size_t i = 0; i < sizeof up2 / sizeof up2[0]; i++) {
+		snprintf(p, sizeof p, up2[i], gfd);
+		expect_root_dir(test_ctx, &v, p);
+	}
+
+	struct stat st, proc;
+	test_int_eq(stat("/proc", &proc), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/self/..", &st,
+			   0, 0, 0), 0);
+	test_true(st.st_ino == proc.st_ino && st.st_dev == proc.st_dev);
+
+	const struct { const char *fmt; long fd, err; } T[] = {
+		{ "/proc/self/fd/%ld/..",     tawcroot_rootfs_fd, TAWC_ENOENT },
+		{ "/dev/fd/%ld/../x",         tawcroot_rootfs_fd, TAWC_ENOENT },
+		{ "/proc/self/fd/%ld/..",     hfd,                TAWC_ENOENT },
+		{ "/proc/self/fd/%ld/../etc", hfd,                TAWC_ENOENT },
+		{ "/proc/self/fd/%ld/..",     pp[0],              TAWC_ENOTDIR },
+		{ "/proc/self/fd/%ld/..",     99999,              TAWC_ENOENT },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		snprintf(p, sizeof p, T[i].fmt, T[i].fd);
+		long rv = th_sys(TAWC_SYS_fstatat, AT_FDCWD, p, &st, 0, 0, 0);
+		if (rv != T[i].err) printf("    row %zu: %s\n", i, p);
+		test_int_eq(rv, T[i].err);
+	}
+	tawcroot_set_guest_exe_path("/etc/probe");
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/self/exe/..",
+			   &st, 0, 0, 0), TAWC_ENOTDIR);
+	tawcroot_set_guest_exe_path(NULL);
+
+	test_int_eq(close(pp[0]), 0);
+	test_int_eq(close(pp[1]), 0);
+	test_int_eq(close(hfd), 0);
+	test_int_eq(close((int)gfd), 0);
+	test_int_eq(chdir("/"), 0);
+	th_teardown(&v);
+}
+
 /* The per-thread fd dir lists the same table as /proc/self/fd and must
  * hide tawcroot's reserved fds the same way. */
 test(hosted_getdents64_hides_reserved_fds_in_task_fd_dir)
@@ -1371,6 +1497,32 @@ test(hosted_chroot_rebuilds_memo_for_new_root)
 	test_int_eq(close((int)fd), 0);
 
 	th_teardown(&v);
+}
+
+/* The exe is named in the new root, or keeps its name outside it. */
+test(hosted_chroot_reanchors_exe_path)
+{
+	static const struct { const char *exe, *root, *want; } T[] = {
+		{ "/usr/lib/probe.so", "/usr",     "/lib/probe.so" },
+		{ "/usr/lib/probe.so", "/lib",     "/probe.so" },
+		{ "/usr/lib/probe.so", "/",        "/usr/lib/probe.so" },
+		{ "/etc/probe",        "/usr",     "/etc/probe" },
+		{ "/etc/probe",        "/etc/sub", "/etc/probe" },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		th_view v;
+		th_setup(&v, "chroot-exe");
+		tawcroot_set_guest_exe_path(T[i].exe);
+		test_int_eq(th_sys(TAWC_SYS_chroot, T[i].root, 0, 0, 0, 0, 0),
+			    0);
+		char buf[64] = {0};
+		test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD,
+				   "/proc/self/exe", buf, sizeof buf - 1, 0, 0),
+			    (long)strlen(T[i].want));
+		test_str_eq(buf, T[i].want);
+		tawcroot_set_guest_exe_path(NULL);
+		th_teardown(&v);
+	}
 }
 
 test(hosted_chroot_reanchors_binds)
@@ -1709,6 +1861,9 @@ static void *racing_forker(void *arg)
 					    .b = (long)"/etc/probe",
 					    .c = O_RDONLY };
 		long fd = tawcroot_dispatch_get(TAWC_SYS_openat)(&a, NULL);
+		/* With the exe named as before it. */
+		if (strcmp(tawcroot_guest_exe_path, "/usr/lib/probe.so"))
+			_exit(2);
 		/* And the child can chroot afterwards. */
 		long cr = sys_chroot("/usr");
 		_exit(fd >= 0 && cr == 0 ? 0 : 1);
@@ -1723,6 +1878,7 @@ test(hosted_chroot_fork_mid_swap_child_rolls_back)
 {
 	th_view v;
 	th_setup(&v, "chroot-fork");
+	tawcroot_set_guest_exe_path("/usr/lib/probe.so");
 	g_reader_go = 0;
 	g_paused = 0;
 	pthread_t t;
@@ -1734,6 +1890,8 @@ test(hosted_chroot_fork_mid_swap_child_rolls_back)
 	test_int_eq(pthread_join(t, NULL), 0);
 	test_true(WIFEXITED(g_fork_status));
 	test_int_eq(WEXITSTATUS(g_fork_status), 0);
+	test_str_eq(tawcroot_guest_exe_path, "/lib/probe.so");
+	tawcroot_set_guest_exe_path(NULL);
 	th_teardown(&v);
 }
 
